@@ -6,10 +6,19 @@ import secrets
 import threading
 from functools import wraps
 from flask import Flask, jsonify, render_template_string, request, session as flask_session
+import db
 from new1 import ChessBoardSession
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
+if not os.environ.get("FLASK_SECRET_KEY"):
+    print("WARNING: FLASK_SECRET_KEY is not set - everyone is logged out on every restart.")
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER")),
+)
+db.init_db()
 
 sessions = {}
 room_game_states = {}
@@ -19,9 +28,6 @@ curriculum_lock = threading.Lock()
 users_lock = threading.Lock()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-THEORY_STORE_PATH = os.path.join(BASE_DIR, "theory_notes.json")
-CURRICULUM_STORE_PATH = os.path.join(BASE_DIR, "theory_curriculum.json")
-USERS_STORE_PATH = os.path.join(BASE_DIR, "users.json")
 THEORY_AUTHOR_PIN = os.environ.get("THEORY_AUTHOR_PIN", "2468")
 
 DEFAULT_CURRICULUM = {
@@ -128,56 +134,22 @@ def _sanitize_curriculum(raw_curr):
 
 
 def _save_curriculum_store(curriculum_obj):
-    with open(CURRICULUM_STORE_PATH, "w", encoding="utf-8") as f:
-        json.dump(curriculum_obj, f, indent=2, ensure_ascii=False)
+    db.save_curriculum(curriculum_obj)
 
 
 def _load_or_init_curriculum():
-    if not os.path.exists(CURRICULUM_STORE_PATH):
+    try:
+        data = db.load_curriculum()
+    except Exception:
+        return json.loads(json.dumps(DEFAULT_CURRICULUM))
+    if data is None:
         seeded = json.loads(json.dumps(DEFAULT_CURRICULUM))
         try:
             _save_curriculum_store(seeded)
         except Exception:
             pass
         return seeded
-    try:
-        with open(CURRICULUM_STORE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return _sanitize_curriculum(data)
-    except Exception:
-        return json.loads(json.dumps(DEFAULT_CURRICULUM))
-
-
-def _load_theory_store():
-    if not os.path.exists(THEORY_STORE_PATH):
-        return {}
-    try:
-        with open(THEORY_STORE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def _save_theory_store(data):
-    with open(THEORY_STORE_PATH, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-
-
-def _load_users_store():
-    if not os.path.exists(USERS_STORE_PATH):
-        return {}
-    try:
-        with open(USERS_STORE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def _save_users_store(data):
-    with open(USERS_STORE_PATH, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+    return _sanitize_curriculum(data)
 
 
 def _hash_password(password, salt_hex=None):
@@ -205,11 +177,10 @@ def _current_user():
     clean = _clean_username(uname)
     if not clean:
         return None
-    with users_lock:
-        users = _load_users_store()
-        if clean in users:
-            return clean
-    return None
+    try:
+        return clean if db.user_exists(clean) else None
+    except Exception:
+        return None
 
 
 def require_auth_api(fn):
@@ -236,6 +207,22 @@ def sanitize_room(raw_room):
     return cleaned[:32] if cleaned else "main"
 
 
+def _is_shared_room_request():
+    data = _req_data()
+    raw_flag = data.get("shared") if "shared" in data else request.args.get("shared", "")
+    return str(raw_flag).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _session_scope_key(raw_room, username=None):
+    room_id = sanitize_room(raw_room)
+    user = _clean_username(username) if username is not None else _current_user()
+    if _is_shared_room_request() and room_id != "main":
+        return f"shared:{room_id}", room_id, user
+    if user:
+        return f"user:{user}:{room_id}", room_id, user
+    return f"guest:{room_id}", room_id, None
+
+
 def _new_game_state_dict():
     return {
         "draw_offer_by": None,
@@ -245,31 +232,35 @@ def _new_game_state_dict():
     }
 
 
-def get_session(raw_room):
-    room_id = sanitize_room(raw_room)
+def get_session(raw_room, username=None):
+    scope_key, room_id, user = _session_scope_key(raw_room, username=username)
+    # Tell the session layer WHO is making this request. Repertoire reads/writes
+    # use this per-request value, so users sharing a room never touch each other's data.
+    db.set_request_user(user)
     with sessions_lock:
-        if room_id not in sessions:
-            sessions[room_id] = ChessBoardSession()
-        if room_id not in room_game_states:
-            room_game_states[room_id] = _new_game_state_dict()
-        return sessions[room_id], room_id
+        if scope_key not in sessions:
+            sessions[scope_key] = ChessBoardSession(username=user)
+        if scope_key not in room_game_states:
+            room_game_states[scope_key] = _new_game_state_dict()
+        return sessions[scope_key], scope_key
 
 
-def _reset_room_game_state_unlocked(room_id):
-    room_game_states[room_id] = _new_game_state_dict()
+def _reset_room_game_state_unlocked(scope_key):
+    room_game_states[scope_key] = _new_game_state_dict()
 
 
 def _req_data():
     return request.get_json(silent=True) or {}
 
 
-def _base_payload(session, room_id, status="ok", message=""):
+def _base_payload(session, scope_key, status="ok", message=""):
     payload = session.to_payload(status=status)
-    payload["room"] = room_id
+    display_room = scope_key.split(":")[-1] if ":" in str(scope_key) else scope_key
+    payload["room"] = display_room
     payload["repertoires"] = session.list_repertoires()
     payload["staged_collection_count"] = len(getattr(session, "staged_collection_games", []) or [])
     with sessions_lock:
-        gstate = room_game_states.setdefault(room_id, _new_game_state_dict())
+        gstate = room_game_states.setdefault(scope_key, _new_game_state_dict())
         payload["draw_offer_by"] = gstate.get("draw_offer_by")
         payload["draw_declined_by"] = gstate.get("draw_declined_by")
         payload["game_outcome"] = dict(gstate["game_outcome"]) if isinstance(gstate.get("game_outcome"), dict) else None
@@ -296,16 +287,9 @@ def register():
     if len(password) < 4:
         return jsonify({"status": "error", "message": "Password must be at least 4 characters."}), 400
 
-    with users_lock:
-        users = _load_users_store()
-        if username in users:
-            return jsonify({"status": "error", "message": "That account name already exists. Please log in instead."}), 409
-        salt_hex, digest_hex = _hash_password(password)
-        users[username] = {
-            "salt": salt_hex,
-            "password_hash": digest_hex,
-        }
-        _save_users_store(users)
+    salt_hex, digest_hex = _hash_password(password)
+    if not db.create_user(username, salt_hex, digest_hex):
+        return jsonify({"status": "error", "message": "That account name already exists. Please log in instead."}), 409
 
     flask_session["username"] = username
     return jsonify({"status": "ok", "authenticated": True, "username": username, "message": f"Account created for {username}."})
@@ -320,11 +304,9 @@ def login():
     if not username or not password:
         return jsonify({"status": "error", "message": "Please enter both username and password."}), 400
 
-    with users_lock:
-        users = _load_users_store()
-        record = users.get(username)
-        if not record or not _verify_password(password, record.get("salt"), record.get("password_hash")):
-            return jsonify({"status": "error", "message": "Invalid username or password."}), 401
+    record = db.get_user(username)
+    if not record or not _verify_password(password, record.get("salt"), record.get("password_hash")):
+        return jsonify({"status": "error", "message": "Invalid username or password."}), 401
 
     flask_session["username"] = username
     return jsonify({"status": "ok", "authenticated": True, "username": username, "message": f"Welcome back, {username}."})
@@ -338,9 +320,9 @@ def logout():
 
 @app.route("/")
 def index():
-    session, room_id = get_session(request.args.get("room", "main"))
-    payload = _base_payload(session, room_id)
     logged_in_user = _current_user() or ""
+    session, scope_key = get_session(request.args.get("room", "main"), username=logged_in_user)
+    payload = _base_payload(session, scope_key)
     return render_template_string(HTML_TEMPLATE, initial_state=payload, logged_in_user=logged_in_user)
 
 
@@ -447,18 +429,16 @@ def save_theory_curriculum():
 @app.route("/theory_data", methods=["GET"])
 @require_auth_api
 def get_theory_data():
-    user_key = _clean_user_key(request.args.get("user", "username"))
-    with theory_lock:
-        store = _load_theory_store()
-        user_entry = store.get(user_key, {"lessons": {}})
-    return jsonify({"status": "ok", "user": user_key, "lessons": user_entry.get("lessons", {})})
+    user_key = _current_user()  # always the logged-in account, never a client-supplied name
+    lessons = db.load_theory_lessons(user_key)
+    return jsonify({"status": "ok", "user": user_key, "lessons": lessons})
 
 
 @app.route("/save_theory_data", methods=["POST"])
 @require_auth_api
 def save_theory_data():
     data = _req_data()
-    user_key = _clean_user_key(data.get("user", "username"))
+    user_key = _current_user()  # always the logged-in account
     lesson_id = str(data.get("lesson_id", "")).strip()
     highlights = data.get("highlights", [])
     note = str(data.get("note", ""))
@@ -487,18 +467,7 @@ def save_theory_data():
                         "color": col,
                     })
 
-    with theory_lock:
-        store = _load_theory_store()
-        if user_key not in store or not isinstance(store[user_key], dict):
-            store[user_key] = {"lessons": {}}
-        if "lessons" not in store[user_key] or not isinstance(store[user_key]["lessons"], dict):
-            store[user_key]["lessons"] = {}
-        store[user_key]["lessons"][lesson_id] = {
-            "highlights": clean_highlights,
-            "note": note,
-        }
-        _save_theory_store(store)
-        user_lessons = store[user_key]["lessons"]
+    user_lessons = db.save_theory_lesson(user_key, lesson_id, clean_highlights, note)
 
     return jsonify({"status": "saved", "user": user_key, "lessons": user_lessons})
 
@@ -7295,5 +7264,28 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 </html>
 """
 
+@app.teardown_request
+def _clear_request_user(_exc):
+    db.set_request_user(None)
+
+
+@app.errorhandler(PermissionError)
+def _handle_permission_error(exc):
+    return jsonify({"status": "error", "message": str(exc) or "Not allowed."}), 403
+
+
+@app.errorhandler(Exception)
+def _handle_unexpected_error(exc):
+    from werkzeug.exceptions import HTTPException
+    if isinstance(exc, HTTPException):
+        return exc
+    app.logger.exception("Unhandled error")
+    return jsonify({"status": "error", "message": "Server error. Please try again."}), 500
+
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", "5000")),
+        debug=os.environ.get("FLASK_DEBUG", "") == "1",
+    )

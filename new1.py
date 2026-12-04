@@ -9,6 +9,7 @@ import threading
 import chess
 import chess.engine
 import chess.pgn
+import db
 
 REPERTOIRE_STORE_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "repertoires.json"
@@ -428,7 +429,7 @@ class MoveNode:
 class ChessBoardSession:
     """Manages a branching chess move tree, notes, Stockfish eval, repertoires, and PGN."""
 
-    def __init__(self, stockfish_path=None, repertoire_file=None):
+    def __init__(self, stockfish_path=None, username=None):
         self.lock = threading.Lock()
         self._next_node_id = 1
         self.start_fen = chess.STARTING_FEN
@@ -438,7 +439,7 @@ class ChessBoardSession:
         self.version = 1
         self.stockfish_path = stockfish_path or find_stockfish_path()
         self.last_eval = {"label": "0.0", "white_pct": 50, "engine_ready": bool(self.stockfish_path)}
-        self.repertoire_file = repertoire_file or REPERTOIRE_STORE_PATH
+        self.username = username  # fallback owner; per-request user (db.get_request_user) wins
         self.active_repertoire = None
         self.pgn_games = []
         self.current_game_index = None
@@ -580,27 +581,23 @@ class ChessBoardSession:
             return "white" if last_node.ply % 2 == 1 else "black"
         return "white" if self.display_board.turn == chess.WHITE else "black"
 
+    def _repertoire_owner(self):
+        return db.get_request_user() or self.username
+
     def _load_repertoire_store_unlocked(self):
-        default_store = {"white": {}, "black": {}}
-        if not self.repertoire_file or not os.path.isfile(self.repertoire_file):
-            return default_store
+        owner = self._repertoire_owner()
+        if not owner:
+            return {"white": {}, "black": {}}
         try:
-            with open(self.repertoire_file, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            if not isinstance(data, dict):
-                return default_store
-            return {
-                "white": data.get("white", {}) if isinstance(data.get("white"), dict) else {},
-                "black": data.get("black", {}) if isinstance(data.get("black"), dict) else {},
-            }
+            return db.load_repertoire_store(owner)
         except Exception:
-            return default_store
+            return {"white": {}, "black": {}}
 
     def _save_repertoire_store_unlocked(self, store):
-        tmp_path = f"{self.repertoire_file}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(store, fh, indent=2, ensure_ascii=False)
-        os.replace(tmp_path, self.repertoire_file)
+        owner = self._repertoire_owner()
+        if not owner:
+            raise PermissionError("Log in to save repertoires.")
+        db.save_repertoire_store(owner, store)
 
     def _normalize_collection_games_unlocked(self, side, name, entry):
         """Returns a normalized list of game dicts stored inside a collection entry,

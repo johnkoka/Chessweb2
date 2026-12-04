@@ -1,3 +1,4 @@
-flask
-gunicorn
-python-chess
+flask>=3.0
+gunicorn>=22.0
+python-chess>=1.10
+psycopg2-binary>=2.9
