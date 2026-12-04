@@ -1,19 +1,27 @@
+import hashlib
+import hmac
 import json
 import os
+import secrets
 import threading
-from flask import Flask, jsonify, render_template_string, request
+from functools import wraps
+from flask import Flask, jsonify, render_template_string, request, session as flask_session
 from new1 import ChessBoardSession
 
 app = Flask(__name__)
+app.secret_key = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
 
 sessions = {}
+room_game_states = {}
 sessions_lock = threading.Lock()
 theory_lock = threading.Lock()
 curriculum_lock = threading.Lock()
+users_lock = threading.Lock()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 THEORY_STORE_PATH = os.path.join(BASE_DIR, "theory_notes.json")
 CURRICULUM_STORE_PATH = os.path.join(BASE_DIR, "theory_curriculum.json")
+USERS_STORE_PATH = os.path.join(BASE_DIR, "users.json")
 THEORY_AUTHOR_PIN = os.environ.get("THEORY_AUTHOR_PIN", "2468")
 
 DEFAULT_CURRICULUM = {
@@ -156,7 +164,67 @@ def _save_theory_store(data):
         json.dump(data, f, indent=2, ensure_ascii=False)
 
 
+def _load_users_store():
+    if not os.path.exists(USERS_STORE_PATH):
+        return {}
+    try:
+        with open(USERS_STORE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_users_store(data):
+    with open(USERS_STORE_PATH, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+
+
+def _hash_password(password, salt_hex=None):
+    salt = bytes.fromhex(salt_hex) if salt_hex else os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 120000)
+    return salt.hex(), digest.hex()
+
+
+def _verify_password(password, salt_hex, digest_hex):
+    if not salt_hex or not digest_hex:
+        return False
+    _, candidate_hex = _hash_password(password, salt_hex=salt_hex)
+    return hmac.compare_digest(candidate_hex, digest_hex)
+
+
+def _clean_username(raw_user):
+    cleaned = "".join(c for c in str(raw_user or "").strip() if c.isalnum() or c in ("-", "_", "."))
+    return cleaned[:32] if len(cleaned) >= 2 else ""
+
+
+def _current_user():
+    uname = flask_session.get("username")
+    if not uname:
+        return None
+    clean = _clean_username(uname)
+    if not clean:
+        return None
+    with users_lock:
+        users = _load_users_store()
+        if clean in users:
+            return clean
+    return None
+
+
+def require_auth_api(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not _current_user():
+            return jsonify({"status": "unauthenticated", "message": "Please log in first."}), 401
+        return fn(*args, **kwargs)
+    return wrapper
+
+
 def _clean_user_key(raw_user):
+    logged = _current_user()
+    if logged:
+        return logged
     cleaned = "".join(c for c in str(raw_user or "username").strip() if c.isalnum() or c in ("-", "_", "."))
     return cleaned[:48] if cleaned else "username"
 
@@ -168,12 +236,27 @@ def sanitize_room(raw_room):
     return cleaned[:32] if cleaned else "main"
 
 
+def _new_game_state_dict():
+    return {
+        "draw_offer_by": None,
+        "draw_declined_by": None,
+        "game_outcome": None,
+        "action_seq": 0,
+    }
+
+
 def get_session(raw_room):
     room_id = sanitize_room(raw_room)
     with sessions_lock:
         if room_id not in sessions:
             sessions[room_id] = ChessBoardSession()
+        if room_id not in room_game_states:
+            room_game_states[room_id] = _new_game_state_dict()
         return sessions[room_id], room_id
+
+
+def _reset_room_game_state_unlocked(room_id):
+    room_game_states[room_id] = _new_game_state_dict()
 
 
 def _req_data():
@@ -185,25 +268,150 @@ def _base_payload(session, room_id, status="ok", message=""):
     payload["room"] = room_id
     payload["repertoires"] = session.list_repertoires()
     payload["staged_collection_count"] = len(getattr(session, "staged_collection_games", []) or [])
+    with sessions_lock:
+        gstate = room_game_states.setdefault(room_id, _new_game_state_dict())
+        payload["draw_offer_by"] = gstate.get("draw_offer_by")
+        payload["draw_declined_by"] = gstate.get("draw_declined_by")
+        payload["game_outcome"] = dict(gstate["game_outcome"]) if isinstance(gstate.get("game_outcome"), dict) else None
+        payload["game_action_seq"] = int(gstate.get("action_seq") or 0)
     if message:
         payload["message"] = message
     return payload
+
+
+@app.route("/auth_status")
+def auth_status():
+    user = _current_user()
+    return jsonify({"authenticated": bool(user), "username": user or ""})
+
+
+@app.route("/register", methods=["POST"])
+def register():
+    data = _req_data()
+    username = _clean_username(data.get("username"))
+    password = str(data.get("password") or "")
+
+    if not username:
+        return jsonify({"status": "error", "message": "Username must be at least 2 characters (letters, numbers, _, -, .)."}), 400
+    if len(password) < 4:
+        return jsonify({"status": "error", "message": "Password must be at least 4 characters."}), 400
+
+    with users_lock:
+        users = _load_users_store()
+        if username in users:
+            return jsonify({"status": "error", "message": "That account name already exists. Please log in instead."}), 409
+        salt_hex, digest_hex = _hash_password(password)
+        users[username] = {
+            "salt": salt_hex,
+            "password_hash": digest_hex,
+        }
+        _save_users_store(users)
+
+    flask_session["username"] = username
+    return jsonify({"status": "ok", "authenticated": True, "username": username, "message": f"Account created for {username}."})
+
+
+@app.route("/login", methods=["POST"])
+def login():
+    data = _req_data()
+    username = _clean_username(data.get("username"))
+    password = str(data.get("password") or "")
+
+    if not username or not password:
+        return jsonify({"status": "error", "message": "Please enter both username and password."}), 400
+
+    with users_lock:
+        users = _load_users_store()
+        record = users.get(username)
+        if not record or not _verify_password(password, record.get("salt"), record.get("password_hash")):
+            return jsonify({"status": "error", "message": "Invalid username or password."}), 401
+
+    flask_session["username"] = username
+    return jsonify({"status": "ok", "authenticated": True, "username": username, "message": f"Welcome back, {username}."})
+
+
+@app.route("/logout", methods=["POST"])
+def logout():
+    flask_session.pop("username", None)
+    return jsonify({"status": "ok", "authenticated": False, "username": ""})
 
 
 @app.route("/")
 def index():
     session, room_id = get_session(request.args.get("room", "main"))
     payload = _base_payload(session, room_id)
-    return render_template_string(HTML_TEMPLATE, initial_state=payload)
+    logged_in_user = _current_user() or ""
+    return render_template_string(HTML_TEMPLATE, initial_state=payload, logged_in_user=logged_in_user)
 
 
 @app.route("/state")
+@require_auth_api
 def state():
     session, room_id = get_session(request.args.get("room", "main"))
     return jsonify(_base_payload(session, room_id))
 
 
+@app.route("/game_action", methods=["POST"])
+@require_auth_api
+def game_action():
+    data = _req_data()
+    session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
+    action = str(data.get("action") or "").strip().lower()
+    side = str(data.get("side") or "w").strip().lower()
+    if side not in ("w", "b"):
+        side = "w"
+
+    msg = ""
+    with sessions_lock:
+        gstate = room_game_states.setdefault(room_id, _new_game_state_dict())
+        gstate["action_seq"] = int(gstate.get("action_seq") or 0) + 1
+
+        if action == "offer_draw":
+            if not gstate.get("game_outcome"):
+                gstate["draw_offer_by"] = side
+                gstate["draw_declined_by"] = None
+                msg = f"{'White' if side == 'w' else 'Black'} offered a draw."
+
+        elif action == "accept_draw":
+            if not gstate.get("game_outcome"):
+                gstate["draw_offer_by"] = None
+                gstate["draw_declined_by"] = None
+                gstate["game_outcome"] = {
+                    "result": "1/2-1/2",
+                    "winner": None,
+                    "reason": "Game drawn by agreement",
+                }
+                msg = "Draw accepted. Game drawn (1/2-1/2)."
+
+        elif action == "decline_draw":
+            if not gstate.get("game_outcome"):
+                gstate["draw_offer_by"] = None
+                gstate["draw_declined_by"] = side
+                msg = f"{'White' if side == 'w' else 'Black'} declined the draw offer."
+
+        elif action == "resign":
+            if not gstate.get("game_outcome"):
+                gstate["draw_offer_by"] = None
+                gstate["draw_declined_by"] = None
+                winner = "b" if side == "w" else "w"
+                res_code = "0-1" if side == "w" else "1-0"
+                reason = "White resigned — Black wins" if side == "w" else "Black resigned — White wins"
+                gstate["game_outcome"] = {
+                    "result": res_code,
+                    "winner": winner,
+                    "reason": reason,
+                }
+                msg = f"{reason} ({res_code})."
+
+        elif action == "reset_game":
+            room_game_states[room_id] = _new_game_state_dict()
+            msg = "Game state reset."
+
+    return jsonify(_base_payload(session, room_id, status="game_action_updated", message=msg))
+
+
 @app.route("/theory_curriculum", methods=["GET"])
+@require_auth_api
 def get_theory_curriculum():
     with curriculum_lock:
         curr = _load_or_init_curriculum()
@@ -211,6 +419,7 @@ def get_theory_curriculum():
 
 
 @app.route("/verify_author_pin", methods=["POST"])
+@require_auth_api
 def verify_author_pin():
     data = _req_data()
     pin = str(data.get("pin", "")).strip()
@@ -220,6 +429,7 @@ def verify_author_pin():
 
 
 @app.route("/save_theory_curriculum", methods=["POST"])
+@require_auth_api
 def save_theory_curriculum():
     data = _req_data()
     pin = str(data.get("pin", "")).strip()
@@ -235,6 +445,7 @@ def save_theory_curriculum():
 
 
 @app.route("/theory_data", methods=["GET"])
+@require_auth_api
 def get_theory_data():
     user_key = _clean_user_key(request.args.get("user", "username"))
     with theory_lock:
@@ -244,6 +455,7 @@ def get_theory_data():
 
 
 @app.route("/save_theory_data", methods=["POST"])
+@require_auth_api
 def save_theory_data():
     data = _req_data()
     user_key = _clean_user_key(data.get("user", "username"))
@@ -292,6 +504,7 @@ def save_theory_data():
 
 
 @app.route("/set_free_edit_mode", methods=["POST"])
+@require_auth_api
 def set_free_edit_mode():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -300,6 +513,7 @@ def set_free_edit_mode():
 
 
 @app.route("/set_position", methods=["POST"])
+@require_auth_api
 def set_position():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -309,11 +523,14 @@ def set_position():
         turn=data.get("turn", "w"),
     )
     if ok:
+        with sessions_lock:
+            _reset_room_game_state_unlocked(room_id)
         session.evaluate_position(depth=10, movetime=0.1)
     return jsonify(_base_payload(session, room_id, status="position_set" if ok else "position_error", message=msg))
 
 
 @app.route("/save_game_changes", methods=["POST"])
+@require_auth_api
 def save_game_changes():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -322,6 +539,7 @@ def save_game_changes():
 
 
 @app.route("/delete_move", methods=["POST"])
+@require_auth_api
 def delete_move():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -332,16 +550,22 @@ def delete_move():
 
 
 @app.route("/move", methods=["POST"])
+@require_auth_api
 def move():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
     ok = session.play_move(data.get("move", ""))
     if ok:
+        with sessions_lock:
+            gstate = room_game_states.setdefault(room_id, _new_game_state_dict())
+            gstate["draw_offer_by"] = None
+            gstate["draw_declined_by"] = None
         session.evaluate_position(depth=10, movetime=0.1)
     return jsonify(_base_payload(session, room_id, status="ok" if ok else "illegal"))
 
 
 @app.route("/repertoire_move", methods=["POST"])
+@require_auth_api
 def repertoire_move():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -367,7 +591,30 @@ def repertoire_move():
     return jsonify(payload)
 
 
+@app.route("/auto_reply", methods=["POST"])
+@require_auth_api
+def auto_reply_now():
+    data = _req_data()
+    session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
+    result = session.trigger_auto_response_from_current_position()
+    if result.get("ok"):
+        session.evaluate_position(depth=10, movetime=0.1)
+    payload = _base_payload(
+        session,
+        room_id,
+        status=result.get("status", "ok"),
+        message=result.get("message", ""),
+    )
+    payload["repertoire_ok"] = bool(result.get("ok"))
+    payload["reply_san"] = result.get("reply_san", "")
+    payload["reply_spoken"] = result.get("reply_spoken", "")
+    payload["at_branch_end"] = bool(result.get("at_branch_end", False))
+    payload["has_more_branches"] = bool(result.get("has_more_branches", False))
+    return jsonify(payload)
+
+
 @app.route("/next_branch", methods=["POST"])
+@require_auth_api
 def next_branch():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -389,6 +636,7 @@ def next_branch():
 
 
 @app.route("/jump_node", methods=["POST"])
+@require_auth_api
 def jump_node():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -397,6 +645,7 @@ def jump_node():
 
 
 @app.route("/promote_branch", methods=["POST"])
+@require_auth_api
 def promote_branch():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -406,6 +655,7 @@ def promote_branch():
 
 
 @app.route("/stockfish_move", methods=["POST"])
+@require_auth_api
 def stockfish_move():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -416,6 +666,7 @@ def stockfish_move():
 
 
 @app.route("/eval", methods=["POST"])
+@require_auth_api
 def eval_pos():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -424,6 +675,7 @@ def eval_pos():
 
 
 @app.route("/save_note", methods=["POST"])
+@require_auth_api
 def save_note():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -432,6 +684,7 @@ def save_note():
 
 
 @app.route("/add_to_collection", methods=["POST"])
+@require_auth_api
 def add_to_collection():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -442,7 +695,19 @@ def add_to_collection():
     return jsonify(_base_payload(session, room_id, status="col_added" if ok else "col_error", message=msg))
 
 
+@app.route("/save_entire_collection", methods=["POST"])
+@require_auth_api
+def save_entire_collection():
+    data = _req_data()
+    session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
+    side = data.get("side")
+    name = data.get("name")
+    ok, msg = session.save_entire_pgn_collection(side=side, name=name)
+    return jsonify(_base_payload(session, room_id, status="col_bulk_saved" if ok else "col_error", message=msg))
+
+
 @app.route("/save_repertoire", methods=["POST"])
+@require_auth_api
 def save_repertoire():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -451,6 +716,7 @@ def save_repertoire():
 
 
 @app.route("/load_repertoire", methods=["POST"])
+@require_auth_api
 def load_repertoire():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -459,6 +725,7 @@ def load_repertoire():
 
 
 @app.route("/delete_repertoire", methods=["POST"])
+@require_auth_api
 def delete_repertoire():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -467,20 +734,29 @@ def delete_repertoire():
 
 
 @app.route("/export_pgn", methods=["POST"])
+@require_auth_api
 def export_pgn():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
-    pgn_str = session.export_pgn(
-        event_name=data.get("event", "Chess Studio Line"),
-        white_name=data.get("white", "White"),
-        black_name=data.get("black", "Black"),
-    )
-    payload = _base_payload(session, room_id, status="pgn_exported", message="PGN exported and saved.")
+    scope = str(data.get("scope") or "single").strip().lower()
+    if scope == "collection":
+        pgn_str = session.export_collection_pgn()
+        msg = "Entire collection PGN exported."
+    else:
+        pgn_str = session.export_pgn(
+            event_name=data.get("event", "Chess Studio Line"),
+            white_name=data.get("white", "White"),
+            black_name=data.get("black", "Black"),
+        )
+        msg = "Current game/line PGN exported."
+    payload = _base_payload(session, room_id, status="pgn_exported", message=msg)
     payload["pgn"] = pgn_str
+    payload["export_scope"] = scope
     return jsonify(payload)
 
 
 @app.route("/import_pgn", methods=["POST"])
+@require_auth_api
 def import_pgn():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -489,6 +765,7 @@ def import_pgn():
 
 
 @app.route("/select_pgn_game", methods=["POST"])
+@require_auth_api
 def select_pgn_game():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -497,6 +774,7 @@ def select_pgn_game():
 
 
 @app.route("/step_back", methods=["POST"])
+@require_auth_api
 def step_back():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -505,6 +783,7 @@ def step_back():
 
 
 @app.route("/step_forward", methods=["POST"])
+@require_auth_api
 def step_forward():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -513,6 +792,7 @@ def step_forward():
 
 
 @app.route("/jump_start", methods=["POST"])
+@require_auth_api
 def jump_start():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -521,6 +801,7 @@ def jump_start():
 
 
 @app.route("/jump_end", methods=["POST"])
+@require_auth_api
 def jump_end():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -529,6 +810,7 @@ def jump_end():
 
 
 @app.route("/jump_move", methods=["POST"])
+@require_auth_api
 def jump_move():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
@@ -537,10 +819,13 @@ def jump_move():
 
 
 @app.route("/reset", methods=["POST"])
+@require_auth_api
 def reset():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
     session.reset_board()
+    with sessions_lock:
+        _reset_room_game_state_unlocked(room_id)
     return jsonify(_base_payload(session, room_id, status="reset"))
 
 
@@ -586,6 +871,104 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       color: var(--text);
       font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       overflow-x: hidden;
+    }
+
+    .auth-gate-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      z-index: 250;
+      background: radial-gradient(circle at top, #1b2432 0%, #0d1015 70%);
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+
+    body.auth-required .auth-gate-backdrop {
+      display: flex;
+    }
+
+    body.auth-required .workspace {
+      visibility: hidden;
+      pointer-events: none;
+    }
+
+    .auth-card {
+      width: 100%;
+      max-width: 390px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 22px 20px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.85);
+    }
+
+    .auth-brand {
+      font-size: 1.2rem;
+      font-weight: 800;
+      margin-bottom: 4px;
+      color: var(--text);
+    }
+
+    .auth-sub {
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin-bottom: 14px;
+      line-height: 1.4;
+    }
+
+    .auth-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      margin-bottom: 14px;
+    }
+
+    .auth-tab-btn {
+      padding: 8px 10px;
+      font-weight: 600;
+      border-radius: 7px;
+    }
+
+    .auth-tab-btn.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    .auth-field {
+      margin-bottom: 10px;
+    }
+
+    .auth-field label {
+      display: block;
+      font-size: 0.76rem;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+
+    .auth-field input {
+      width: 100%;
+      padding: 8px 10px;
+      font-size: 0.88rem;
+    }
+
+    .auth-error {
+      min-height: 18px;
+      font-size: 0.78rem;
+      color: #fca5a5;
+      margin-bottom: 8px;
+      line-height: 1.35;
+    }
+
+    .auth-submit-btn {
+      width: 100%;
+      padding: 10px 12px;
+      font-size: 0.92rem;
+      font-weight: 700;
     }
 
     .workspace {
@@ -784,6 +1167,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       justify-content: flex-end;
     }
 
+    .eval-bar.flipped {
+      justify-content: flex-start;
+    }
+
     .eval-white {
       width: 100%;
       background: #f4f6f9;
@@ -817,6 +1204,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       max-height: calc(100vh - 20px);
       overflow-y: auto;
       z-index: 10;
+    }
+
+    body.panels-hidden .side-col {
+      display: none !important;
     }
 
     @media (max-width: 1260px) {
@@ -1054,6 +1445,25 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       display: block;
     }
 
+    .draw-offer-strip {
+      display: none;
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: rgba(56, 189, 248, 0.14);
+      border: 1px solid #38bdf8;
+      font-size: 0.82rem;
+      color: #e0f2fe;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    body.game-mode .draw-offer-strip.visible {
+      display: flex;
+    }
+
     .btn-row {
       display: flex;
       flex-wrap: wrap;
@@ -1110,8 +1520,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       height: 112px;
       max-height: 360px;
       overflow-y: auto;
+      overscroll-behavior: contain;
       resize: vertical;
-      scroll-behavior: smooth;
+      scroll-behavior: auto;
       display: flex;
       flex-direction: column;
       gap: 5px;
@@ -1227,7 +1638,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       min-height: 36px;
       max-height: 76px;
       overflow-y: auto;
-      scroll-behavior: smooth;
+      overscroll-behavior: contain;
+      scroll-behavior: auto;
     }
 
     .note-box-shell {
@@ -1928,6 +2340,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     body.landing-mode .game-controls-bar,
     body.landing-mode .theory-controls-bar,
     body.landing-mode .game-banner-strip,
+    body.landing-mode .draw-offer-strip,
     body.landing-mode .side-board-actions,
     body.landing-mode .eval-wrap,
     body.landing-mode .theory-left-pane,
@@ -1955,8 +2368,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       padding: 16px;
     }
 
-    body.landing-mode .landing-backdrop,
-    body.menu-open .landing-backdrop {
+    body:not(.auth-required).landing-mode .landing-backdrop,
+    body:not(.auth-required).menu-open .landing-backdrop {
       display: flex;
     }
 
@@ -2110,6 +2523,32 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   </style>
 </head>
 <body>
+  <!-- Login / Create Account Gate (Shown First Before Entering Account & Main Menu) -->
+  <div class="auth-gate-backdrop" id="authGateBackdrop" aria-modal="true" role="dialog">
+    <div class="auth-card" onclick="event.stopPropagation()">
+      <div class="auth-brand">Chess Studio</div>
+      <div class="auth-sub" id="authSubtitle">Log in to your account or create a new one to play games, analyze positions, and train.</div>
+
+      <div class="auth-tabs">
+        <button type="button" class="auth-tab-btn active" id="authTabLoginBtn">Log In</button>
+        <button type="button" class="auth-tab-btn" id="authTabRegisterBtn">Create Account</button>
+      </div>
+
+      <form id="authForm">
+        <div class="auth-field">
+          <label for="authUsernameInput">Account / Username</label>
+          <input type="text" id="authUsernameInput" autocomplete="username" placeholder="e.g. player1" required />
+        </div>
+        <div class="auth-field">
+          <label for="authPasswordInput">Password</label>
+          <input type="password" id="authPasswordInput" autocomplete="current-password" placeholder="Enter password" required />
+        </div>
+        <div class="auth-error" id="authErrorMsg"></div>
+        <button type="submit" class="primary auth-submit-btn" id="authSubmitBtn">Log In</button>
+      </form>
+    </div>
+  </div>
+
   <div class="workspace">
     <!-- Analysis View Rook -->
     <div class="rook-widget analysis-rook" id="rookWidget" title="Drag rook to move · Click sections">
@@ -2439,6 +2878,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                       <span>Settings</span>
                       <span class="badge">&#9656;</span>
                     </button>
+                    <button type="button" class="landing-main-btn danger" id="landLogoutBtn">
+                      <span>Log Out</span>
+                      <span class="badge" style="color:#fca5a5;">Account</span>
+                    </button>
                   </div>
                 </div>
 
@@ -2490,7 +2933,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                   </div>
                   <div class="landing-setting-row">
                     <span>Account Name</span>
-                    <input type="text" id="landUsernameInput" value="username" style="max-width:155px;" />
+                    <span class="badge" id="landAccountNameDisplay">username</span>
+                  </div>
+                  <div class="landing-setting-row">
+                    <span>Show Side Panels</span>
+                    <input type="checkbox" id="landPanelsToggle" checked />
                   </div>
                   <div class="landing-setting-row">
                     <span>Show Evaluation Bar</span>
@@ -2529,13 +2976,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <button type="button" id="theorySfMoveBtn" class="game-ctrl-btn primary">Best Move</button>
           </div>
 
+          <div class="draw-offer-strip" id="drawOfferStrip">
+            <span id="drawOfferText">Opponent offered a draw.</span>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="mini primary" id="acceptDrawBtn">Accept Draw</button>
+              <button type="button" class="mini" id="declineDrawBtn">Decline</button>
+            </div>
+          </div>
+
           <div class="game-banner-strip" id="gameBannerStrip"></div>
         </div>
       </div>
     </div>
 
     <div class="side-col">
-      <div class="card">
+      <div class="card" id="moveTreeCard">
         <div class="header-bar">
           <strong>Move Tree &amp; Branches</strong>
           <span id="counterLabel" class="badge"></span>
@@ -2610,6 +3065,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <button type="button" class="mini" id="prevPgnGameBtn" title="Previous game in collection">&lt; Prev</button>
             <select id="pgnGameSelect" title="Select game from collection"></select>
             <button type="button" class="mini" id="nextPgnGameBtn" title="Next game in collection">Next &gt;</button>
+          </div>
+          <div class="btn-row" style="margin-top:6px;">
+            <button type="button" class="mini primary" id="saveEntireCollectionBtn" style="width:100%;" title="Save all imported games in this PGN into a permanent White or Black collection">Save Entire Collection</button>
           </div>
         </div>
         <div class="pgn-clickable-wrap" id="pgnClickableMoves"></div>
@@ -2696,7 +3154,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <input type="text" id="colNewNameInput" placeholder="e.g. Collection 1" />
         </div>
 
-        <div class="col-field-block">
+        <div class="col-field-block" id="colGameTitleBlock">
           <label class="col-field-label" for="colGameTitleInput">Game Title</label>
           <input type="text" id="colGameTitleInput" placeholder="e.g. Ruy Lopez, Catalan..." />
         </div>
@@ -2709,10 +3167,33 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
   </div>
 
+  <!-- Export Scope Modal (Single Line vs Entire Collection) -->
+  <div class="col-modal-backdrop" id="exportScopeModal" onclick="closeExportScopeModal()">
+    <div class="col-modal-card" onclick="event.stopPropagation()">
+      <button type="button" class="modal-close-x" id="closeExportScopeXBtn" title="Close">&times;</button>
+      <div class="col-modal-title">Export PGN</div>
+      <div class="col-modal-sub" id="exportScopeSub">Would you like to export just this single game/line or the entire collection?</div>
+      <div class="landing-stack" style="margin-top:8px;">
+        <button type="button" class="landing-main-btn" id="exportSingleLineBtn">
+          <span>Current Game / Line Only</span>
+          <span class="badge">Single .pgn</span>
+        </button>
+        <button type="button" class="landing-main-btn primary" id="exportEntireCollectionBtn">
+          <span>Entire Collection</span>
+          <span class="badge" id="exportCollectionCountBadge" style="color:#dbeafe;">All games</span>
+        </button>
+      </div>
+      <div class="btn-row" style="margin-top:10px;">
+        <button type="button" style="width:100%;" id="exportScopeCancelBtn">Cancel</button>
+      </div>
+    </div>
+  </div>
+
   <div class="theory-popup-toast" id="appToast">Coming soon</div>
 
   <script>
     const INITIAL_STATE = {{ initial_state | tojson }};
+    const LOGGED_IN_USER = {{ logged_in_user | tojson }};
     const GLYPHS = {
       K: "\u2654", Q: "\u2655", R: "\u2656", B: "\u2657", N: "\u2658", P: "\u2659",
       k: "\u265A", q: "\u265B", r: "\u265C", b: "\u265D", n: "\u265E", p: "\u265F"
@@ -2746,6 +3227,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     let state = INITIAL_STATE;
     let flipped = false;
+    let panelsHidden = false;
     let selectedSq = null;
     let markedSquares = [];
     let invalidSquareFlash = null;
@@ -2759,7 +3241,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let playTimer = null;
     let playBusy = false;
     let lastExportedPgn = "";
-    let currentUsername = localStorage.getItem("chess_studio_username") || "username";
+    let currentUsername = (LOGGED_IN_USER || "").trim();
+    let isAuthenticated = Boolean(currentUsername);
+    let authModeTab = "login";
     let landingChosenSide = "white";
     let landingChosenOpponent = "bot";
     let landingAutoFlipBlack = true;
@@ -2780,6 +3264,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let rematchDecisionTimer = null;
     let rematchStatusMessage = "";
     let gameBannerMessage = "";
+    let lastSeenDeclinedSeq = 0;
     let confirmActionCallback = null;
     let confirmSecondaryCallback = null;
 
@@ -2800,13 +3285,195 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let authorFullscreen = false;
     let expandedAuthorMetaField = null;
 
-    // Voice Recognition & Speech Synthesis state
     const SpeechRecClass = window.SpeechRecognition || window.webkitSpeechRecognition || null;
     let voiceModeActive = false;
     let speechRecognizer = null;
     let voiceSpeaking = false;
     let voiceProcessingMove = false;
     let voiceRestartTimer = null;
+
+    function syncAuthGateUI() {
+      document.body.classList.toggle("auth-required", !isAuthenticated);
+      const tabLogin = document.getElementById("authTabLoginBtn");
+      const tabReg = document.getElementById("authTabRegisterBtn");
+      const submitBtn = document.getElementById("authSubmitBtn");
+      const subtitle = document.getElementById("authSubtitle");
+      const passInput = document.getElementById("authPasswordInput");
+
+      if (tabLogin && tabReg) {
+        tabLogin.classList.toggle("active", authModeTab === "login");
+        tabReg.classList.toggle("active", authModeTab === "register");
+      }
+      if (submitBtn) {
+        submitBtn.textContent = authModeTab === "register" ? "Create Account & Enter" : "Log In";
+      }
+      if (subtitle) {
+        subtitle.textContent = authModeTab === "register"
+          ? "Create a new account to save your theory notes and enter your game workspace."
+          : "Log in to your account to access Play Game, Analysis, Train, and Settings.";
+      }
+      if (passInput) {
+        passInput.autocomplete = authModeTab === "register" ? "new-password" : "current-password";
+      }
+    }
+
+    function setAuthError(msg = "") {
+      const el = document.getElementById("authErrorMsg");
+      if (el) el.textContent = msg;
+    }
+
+    async function handleAuthSubmit(e) {
+      e.preventDefault();
+      setAuthError("");
+      const username = document.getElementById("authUsernameInput").value.trim();
+      const password = document.getElementById("authPasswordInput").value;
+      const endpoint = authModeTab === "register" ? "/register" : "/login";
+
+      const submitBtn = document.getElementById("authSubmitBtn");
+      if (submitBtn) submitBtn.disabled = true;
+
+      try {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username, password })
+        });
+        const data = await res.json();
+        if (!res.ok || !data || !data.authenticated) {
+          setAuthError((data && data.message) || "Authentication failed.");
+          return;
+        }
+
+        currentUsername = data.username || username;
+        isAuthenticated = true;
+        appScreenMode = "landing";
+        menuOverlayOpen = false;
+        hasEnteredActivity = false;
+        showLandingStep("main");
+        updateLandingGreeting(currentUsername);
+        syncTheoryAccountBadge();
+        syncAuthGateUI();
+        syncMenuClasses();
+        document.getElementById("authPasswordInput").value = "";
+
+        const stateRes = await fetch(`/state?room=${encodeURIComponent(roomName())}`, { cache: "no-store" });
+        if (stateRes.ok) {
+          state = await stateRes.json();
+          render();
+        }
+      } catch (err) {
+        setAuthError("Network error. Please try again.");
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    }
+
+    async function handleLogout() {
+      stopAutoPlay();
+      setVoiceMode(false);
+      closeAuthorEditorDrawer();
+      try {
+        await fetch("/logout", { method: "POST" });
+      } catch (e) {}
+      isAuthenticated = false;
+      currentUsername = "";
+      appScreenMode = "landing";
+      menuOverlayOpen = false;
+      hasEnteredActivity = false;
+      authModeTab = "login";
+      setAuthError("");
+      document.getElementById("authPasswordInput").value = "";
+      syncAuthGateUI();
+      syncMenuClasses();
+      setTimeout(() => {
+        const uInp = document.getElementById("authUsernameInput");
+        if (uInp) uInp.focus();
+      }, 30);
+    }
+
+    function syncPanelsVisibilityUI() {
+      document.body.classList.toggle("panels-hidden", panelsHidden);
+      const panelsCheckbox = document.getElementById("landPanelsToggle");
+      if (panelsCheckbox) {
+        panelsCheckbox.checked = !panelsHidden;
+      }
+    }
+
+    function getMyGameSideChar() {
+      return landingChosenSide === "black" ? "b" : "w";
+    }
+
+    function syncDrawOfferUI() {
+      const strip = document.getElementById("drawOfferStrip");
+      const textEl = document.getElementById("drawOfferText");
+      if (!strip || !textEl) return;
+
+      const offerBy = state.draw_offer_by || null;
+      const mySide = getMyGameSideChar();
+      const hasOutcome = Boolean(gameResultInfo || state.game_outcome || state.game_over);
+
+      if (appScreenMode === "game" && !hasOutcome && offerBy && offerBy !== mySide) {
+        const senderName = offerBy === "w" ? "White" : "Black";
+        textEl.textContent = `${senderName} offered a draw.`;
+        strip.classList.add("visible");
+      } else {
+        strip.classList.remove("visible");
+      }
+    }
+
+    async function sendGameAction(actionName, extra = {}) {
+      const payload = await postAction("/game_action", Object.assign({
+        action: actionName,
+        side: getMyGameSideChar(),
+      }, extra));
+      if (payload) {
+        syncServerGameState(payload, { showFinalMoveFirst: false });
+      }
+      return payload;
+    }
+
+    function syncServerGameState(payload, options = {}) {
+      if (!payload) return;
+
+      const seq = Number(payload.game_action_seq || 0);
+      if (payload.draw_declined_by && payload.draw_declined_by !== getMyGameSideChar() && seq > lastSeenDeclinedSeq) {
+        lastSeenDeclinedSeq = seq;
+        const decliner = payload.draw_declined_by === "w" ? "White" : "Black";
+        showToastMessage(`${decliner} declined the draw offer`);
+      }
+
+      if (payload.game_outcome && typeof payload.game_outcome === "object") {
+        const outcome = payload.game_outcome;
+        if (!gameResultInfo || gameResultInfo.reason !== outcome.reason || gameResultInfo.result !== outcome.result) {
+          stopAutoPlay();
+          gameResultInfo = {
+            result: outcome.result,
+            winner: outcome.winner ?? null,
+            reason: outcome.reason || "Game over",
+          };
+          rematchWaiting = false;
+          rematchStatusMessage = "";
+          selectedSq = null;
+          setGameBanner(`${gameResultInfo.reason} (${gameResultInfo.result})`);
+          renderBoard();
+          syncMenuClasses();
+
+          clearGameOverDelayTimer();
+          if (options.showFinalMoveFirst) {
+            gameOverDelayTimer = setTimeout(() => {
+              gameOverDelayTimer = null;
+              if (appScreenMode === "game" && gameResultInfo) {
+                openGameOverModalNow();
+              }
+            }, 650);
+          } else {
+            openGameOverModalNow();
+          }
+        }
+      }
+
+      syncDrawOfferUI();
+    }
 
     function syncVoiceModeUI() {
       const conePart = document.getElementById("analysisUpperConePart");
@@ -2944,11 +3611,42 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         if (payload) {
           state = payload;
-          if (typeof state.pgn === "string") {
+      
+    (function setupMoveTreeScrollContainment() {
+      const scrollContainers = [
+        document.getElementById("movesWrap"),
+        document.getElementById("pgnClickableMoves")
+      ].filter(Boolean);
+
+      scrollContainers.forEach((wrap) => {
+        wrap.addEventListener("wheel", (e) => {
+          const maxScroll = wrap.scrollHeight - wrap.clientHeight;
+          if (maxScroll <= 0) {
+            return;
+          }
+          const deltaY = e.deltaY || 0;
+          if (deltaY === 0) return;
+
+          const atTop = wrap.scrollTop <= 0;
+          const atBottom = wrap.scrollTop >= maxScroll - 1;
+
+          const canScrollDownInside = deltaY > 0 && !atBottom;
+          const canScrollUpInside = deltaY < 0 && !atTop;
+
+          if (canScrollDownInside || canScrollUpInside) {
+            wrap.scrollTop = Math.max(0, Math.min(maxScroll, wrap.scrollTop + deltaY));
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        }, { passive: false });
+      });
+    })();
+
+    if (typeof state.pgn === "string") {
             lastExportedPgn = state.pgn;
           }
           editingNote = false;
-          render();
+          render({ bringTreeIntoView: true });
           if (payload.message) {
             showToastMessage(payload.message);
           }
@@ -2993,7 +3691,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         return;
       }
 
-      if (isModalBlockingInteraction() || pendingPromotionMove || gameResultInfo || state.game_over) {
+      if (isModalBlockingInteraction() || pendingPromotionMove || gameResultInfo || state.game_over || state.game_outcome) {
         return;
       }
 
@@ -3002,7 +3700,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       try {
         const prevNodeId = state.node_id;
-        await finalizeMove(spokenRaw, { fromVoice: true });
+        await finalizeMove(spokenRaw, { fromVoice: true, bringTreeIntoView: true });
 
         if (state.node_id !== prevNodeId) {
           const hist = state.san_history || [];
@@ -3193,7 +3891,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         playBusy = true;
         const prevNode = state.node_id;
         try {
-          await postAction("/step_forward", {}, { keepAutoPlay: true });
+          await postAction("/step_forward", {}, { keepAutoPlay: true, scrollMoveTree: true });
         } finally {
           playBusy = false;
         }
@@ -3231,15 +3929,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       el.classList.toggle("has-msg", Boolean(gameBannerMessage));
     }
 
-    function isGameCurrentlyActive() {
-      return (appScreenMode === "game" || (menuOverlayOpen && lastActivityMode === "game")) && !gameResultInfo && !state.game_over;
-    }
-
     function isModalBlockingInteraction() {
       return (
+        !isAuthenticated ||
         appScreenMode === "landing" ||
         menuOverlayOpen ||
         document.getElementById("collectionModal").classList.contains("open") ||
+        document.getElementById("exportScopeModal").classList.contains("open") ||
         document.getElementById("positionEditorModal").classList.contains("open") ||
         document.getElementById("confirmModal").classList.contains("open") ||
         gameOverModalOpen ||
@@ -3294,17 +3990,40 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       syncMenuClasses();
     }
 
-    function openCollectionModal() {
-      const hasMoves = Array.isArray(state.move_tree) && state.move_tree.length > 0;
-      const hasCustomFen = Boolean(state.has_fen);
-      if (!hasMoves && !hasCustomFen) {
-        showToastMessage("Play or import moves before saving to a collection");
-        return;
+    let colModalMode = "single";
+
+    function openCollectionModal(mode = "single") {
+      const games = Array.isArray(state.pgn_games) ? state.pgn_games : [];
+      if (mode === "bulk") {
+        if (!games.length) {
+          showToastMessage("Import a PGN collection first");
+          return;
+        }
+      } else {
+        const hasMoves = Array.isArray(state.move_tree) && state.move_tree.length > 0;
+        const hasCustomFen = Boolean(state.has_fen);
+        if (!hasMoves && !hasCustomFen) {
+          showToastMessage("Play or import moves before saving to a collection");
+          return;
+        }
       }
 
+      colModalMode = mode;
       colModalSide = null;
       document.getElementById("colStepSide").style.display = "block";
       document.getElementById("colStepCollection").style.display = "none";
+
+      const titleEl = document.querySelector("#colStepSide .col-modal-title");
+      const subEl = document.querySelector("#colStepSide .col-modal-sub");
+      if (titleEl && subEl) {
+        if (mode === "bulk") {
+          titleEl.textContent = `Save Entire Collection (${games.length} Games)`;
+          subEl.innerHTML = `Save all <strong>${games.length}</strong> imported games to <strong>White</strong> or <strong>Black</strong>?`;
+        } else {
+          titleEl.textContent = "Add to Collection / Save Line";
+          subEl.innerHTML = "Is this game or line for <strong>White</strong> or <strong>Black</strong>?";
+        }
+      }
 
       const typedName = document.getElementById("repNameInput").value.trim();
       document.getElementById("colNewNameInput").value = typedName;
@@ -3316,6 +4035,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function closeCollectionModal() {
       colModalSide = null;
+      colModalMode = "single";
       document.getElementById("collectionModal").classList.remove("open");
       syncMenuClasses();
     }
@@ -3323,11 +4043,27 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     function showCollectionStepForSide(side) {
       colModalSide = side;
       const sideLabel = side === "black" ? "Black" : "White";
+      const gamesCount = Array.isArray(state.pgn_games) ? state.pgn_games : 0;
+      const isBulk = colModalMode === "bulk";
+
       document.getElementById("colStepSide").style.display = "none";
       document.getElementById("colStepCollection").style.display = "block";
-      document.getElementById("colChosenSideTitle").textContent = `${sideLabel} Collection`;
-      document.getElementById("colChosenSideHint").textContent =
-        `Pick an existing ${sideLabel} collection or type a new collection name, and enter a title for this game.`;
+      document.getElementById("colChosenSideTitle").textContent = isBulk
+        ? `Save ${gamesCount} Games to ${sideLabel}`
+        : `${sideLabel} Collection`;
+      document.getElementById("colChosenSideHint").textContent = isBulk
+        ? `Pick an existing ${sideLabel} collection to append all ${gamesCount} games into, or enter a new collection name.`
+        : `Pick an existing ${sideLabel} collection or type a new collection name, and enter a title for this game.`;
+
+      const gameTitleBlock = document.getElementById("colGameTitleBlock");
+      if (gameTitleBlock) {
+        gameTitleBlock.style.display = isBulk ? "none" : "block";
+      }
+
+      const confirmBtn = document.getElementById("colConfirmSaveBtn");
+      if (confirmBtn) {
+        confirmBtn.textContent = isBulk ? `Save All ${gamesCount} Games` : "Save to Collection";
+      }
 
       const selectEl = document.getElementById("colExistingSelect");
       const list = ((state.repertoires && state.repertoires[side]) || []);
@@ -3362,13 +4098,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         });
       }
 
-      const gameTitleInput = document.getElementById("colGameTitleInput");
-      gameTitleInput.focus();
+      if (isBulk) {
+        document.getElementById("colNewNameInput").focus();
+      } else {
+        document.getElementById("colGameTitleInput").focus();
+      }
     }
 
     function getStateSignature(payload) {
       if (!payload) return "";
       const lastMv = Array.isArray(payload.last_move) ? payload.last_move.join("-") : "";
+      const outcomeSig = payload.game_outcome ? `${payload.game_outcome.result}:${payload.game_outcome.reason}` : "";
       return [
         payload.node_id || "",
         payload.move_index ?? 0,
@@ -3380,18 +4120,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         payload.status || "",
         payload.current_game_index ?? -1,
         (payload.pgn_games || []).length,
-        payload.free_edit_mode ? "1" : "0"
+        payload.free_edit_mode ? "1" : "0",
+        payload.draw_offer_by || "",
+        payload.draw_declined_by || "",
+        payload.game_action_seq ?? 0,
+        outcomeSig
       ].join("|");
     }
 
     function shouldPollTwoPlayerState() {
       return (
+        isAuthenticated &&
         appScreenMode === "game" &&
         landingChosenOpponent === "human" &&
         !isModalBlockingInteraction() &&
-        !pendingPromotionMove &&
-        !gameResultInfo &&
-        !state.game_over
+        !pendingPromotionMove
       );
     }
 
@@ -3421,6 +4164,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                   }
                 }
                 render();
+                syncServerGameState(nextState, { showFinalMoveFirst: true });
                 checkAutomaticGameOutcome({ showFinalMoveFirst: true });
               }
             } catch (e) {
@@ -3446,13 +4190,113 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       syncAnalysisRookResponseUI();
     }
 
+    function hasExplicitCastlingRight(fenStr, rightChar) {
+      if (!fenStr || typeof fenStr !== "string") return false;
+      const parts = fenStr.trim().split(/\s+/);
+      if (parts.length < 3) return false;
+      const castlingField = parts[2];
+      return castlingField !== "-" && castlingField.includes(rightChar);
+    }
+
+    function isSquareAttackedByOpponent(boardMap, targetSq, oppColor) {
+      if (!boardMap || !targetSq || !/^[a-h][1-8]$/.test(targetSq)) return false;
+      const fIdx = FILES.indexOf(targetSq[0]);
+      const rIdx = parseInt(targetSq[1], 10) - 1;
+      if (fIdx < 0 || rIdx < 0) return false;
+
+      const isOpp = (sym) => {
+        if (!sym) return false;
+        return oppColor === "w" ? sym === sym.toUpperCase() : sym === sym.toLowerCase();
+      };
+      const pieceKind = (sym) => (sym ? sym.toLowerCase() : "");
+
+      // Pawn attacks (pawn attacks toward higher rank for white, lower rank for black)
+      const pawnRankStep = oppColor === "w" ? -1 : 1;
+      for (const df of [-1, 1]) {
+        const pf = fIdx + df;
+        const pr = rIdx + pawnRankStep;
+        if (pf >= 0 && pf < 8 && pr >= 0 && pr < 8) {
+          const pSq = `${FILES[pf]}${pr + 1}`;
+          const sym = boardMap[pSq];
+          if (isOpp(sym) && pieceKind(sym) === "p") return true;
+        }
+      }
+
+      // Knight attacks
+      const knightJumps = [
+        [-2, -1], [-2, 1], [-1, -2], [-1, 2],
+        [1, -2], [1, 2], [2, -1], [2, 1]
+      ];
+      for (const [df, dr] of knightJumps) {
+        const nf = fIdx + df;
+        const nr = rIdx + dr;
+        if (nf >= 0 && nf < 8 && nr >= 0 && nr < 8) {
+          const nSq = `${FILES[nf]}${nr + 1}`;
+          const sym = boardMap[nSq];
+          if (isOpp(sym) && pieceKind(sym) === "n") return true;
+        }
+      }
+
+      // Orthogonal rays: rook / queen
+      const orthoDirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+      for (const [df, dr] of orthoDirs) {
+        let cf = fIdx + df;
+        let cr = rIdx + dr;
+        while (cf >= 0 && cf < 8 && cr >= 0 && cr < 8) {
+          const cSq = `${FILES[cf]}${cr + 1}`;
+          const sym = boardMap[cSq];
+          if (sym) {
+            if (isOpp(sym) && (pieceKind(sym) === "r" || pieceKind(sym) === "q")) return true;
+            break;
+          }
+          cf += df;
+          cr += dr;
+        }
+      }
+
+      // Diagonal rays: bishop / queen
+      const diagDirs = [[1, 1], [1, -1], [-1, 1], [-1, -1]];
+      for (const [df, dr] of diagDirs) {
+        let cf = fIdx + df;
+        let cr = rIdx + dr;
+        while (cf >= 0 && cf < 8 && cr >= 0 && cr < 8) {
+          const cSq = `${FILES[cf]}${cr + 1}`;
+          const sym = boardMap[cSq];
+          if (sym) {
+            if (isOpp(sym) && (pieceKind(sym) === "b" || pieceKind(sym) === "q")) return true;
+            break;
+          }
+          cf += df;
+          cr += dr;
+        }
+      }
+
+      // Adjacent king attacks
+      for (let df = -1; df <= 1; df++) {
+        for (let dr = -1; dr <= 1; dr++) {
+          if (df === 0 && dr === 0) continue;
+          const kf = fIdx + df;
+          const kr = rIdx + dr;
+          if (kf >= 0 && kf < 8 && kr >= 0 && kr < 8) {
+            const kSq = `${FILES[kf]}${kr + 1}`;
+            const sym = boardMap[kSq];
+            if (isOpp(sym) && pieceKind(sym) === "k") return true;
+          }
+        }
+      }
+
+      return false;
+    }
+
     function getLegalCastlingUciForVisualSide(visualSide) {
-      if (appScreenMode !== "game" || gameResultInfo || state.game_over) return null;
+      if (appScreenMode !== "game" || gameResultInfo || state.game_over || state.game_outcome) return null;
       const mySideChar = landingChosenSide === "black" ? "b" : "w";
       if (state.turn !== mySideChar) return null;
 
       const legal = state.legal_moves || [];
       const turn = state.turn;
+      const boardMap = state.board || {};
+      const fenStr = state.fen || "";
       if (!turn || !legal.length) return null;
 
       const boardSideOnVisualSide =
@@ -3460,19 +4304,73 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           ? (flipped ? "kingside" : "queenside")
           : (flipped ? "queenside" : "kingside");
 
-      const candidatesByTurnAndSide = {
+      const wingSpecs = {
         w: {
-          kingside: ["e1g1", "e1h1"],
-          queenside: ["e1c1", "e1a1"],
+          kingside: {
+            rightChar: "K",
+            kingFrom: "e1",
+            kingSym: "K",
+            rookFrom: "h1",
+            rookSym: "R",
+            pathEmpty: ["f1", "g1"],
+            kingSafeCheck: ["e1", "f1", "g1"],
+            uciCandidates: ["e1g1", "e1h1"],
+          },
+          queenside: {
+            rightChar: "Q",
+            kingFrom: "e1",
+            kingSym: "K",
+            rookFrom: "a1",
+            rookSym: "R",
+            pathEmpty: ["b1", "c1", "d1"],
+            kingSafeCheck: ["e1", "d1", "c1"],
+            uciCandidates: ["e1c1", "e1a1"],
+          },
         },
         b: {
-          kingside: ["e8g8", "e8h8"],
-          queenside: ["e8c8", "e8a8"],
+          kingside: {
+            rightChar: "k",
+            kingFrom: "e8",
+            kingSym: "k",
+            rookFrom: "h8",
+            rookSym: "r",
+            pathEmpty: ["f8", "g8"],
+            kingSafeCheck: ["e8", "f8", "g8"],
+            uciCandidates: ["e8g8", "e8h8"],
+          },
+          queenside: {
+            rightChar: "q",
+            kingFrom: "e8",
+            kingSym: "k",
+            rookFrom: "a8",
+            rookSym: "r",
+            pathEmpty: ["b8", "c8", "d8"],
+            kingSafeCheck: ["e8", "d8", "c8"],
+            uciCandidates: ["e8c8", "e8a8"],
+          },
         },
       };
 
-      const possible = (candidatesByTurnAndSide[turn] && candidatesByTurnAndSide[turn][boardSideOnVisualSide]) || [];
-      for (const uci of possible) {
+      const spec = wingSpecs[turn] && wingSpecs[turn][boardSideOnVisualSide];
+      if (!spec) return null;
+
+      // Must explicitly have castling right in FEN and matching king/rook on home squares
+      if (!hasExplicitCastlingRight(fenStr, spec.rightChar)) return null;
+      if (boardMap[spec.kingFrom] !== spec.kingSym) return null;
+      if (boardMap[spec.rookFrom] !== spec.rookSym) return null;
+
+      // All squares between king and rook must be empty
+      for (const emptySq of spec.pathEmpty) {
+        if (boardMap[emptySq]) return null;
+      }
+
+      // King cannot castle out of, through, or into check
+      const oppColor = turn === "w" ? "b" : "w";
+      for (const checkSq of spec.kingSafeCheck) {
+        if (isSquareAttackedByOpponent(boardMap, checkSq, oppColor)) return null;
+      }
+
+      for (const uci of spec.uciCandidates) {
         if (legal.includes(uci)) {
           return uci;
         }
@@ -3496,18 +4394,24 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function syncMenuClasses() {
-      const showCloseX = hasEnteredActivity && (menuOverlayOpen || appScreenMode === "landing");
-      document.body.classList.toggle("landing-mode", appScreenMode === "landing");
-      document.body.classList.toggle("game-mode", appScreenMode === "game");
-      document.body.classList.toggle("theory-mode", appScreenMode === "theory");
+      const showCloseX = isAuthenticated && hasEnteredActivity && (menuOverlayOpen || appScreenMode === "landing");
+      document.body.classList.toggle("landing-mode", isAuthenticated && appScreenMode === "landing");
+      document.body.classList.toggle("game-mode", isAuthenticated && appScreenMode === "game");
+      document.body.classList.toggle("theory-mode", isAuthenticated && appScreenMode === "theory");
       document.body.classList.toggle("menu-open", showCloseX);
       document.body.classList.toggle("menu-locked", isModalBlockingInteraction());
+      syncPanelsVisibilityUI();
       syncRookShaftLabels();
       syncGameSideRooksState();
+      syncDrawOfferUI();
       syncTwoPlayerPolling();
     }
 
     function openMenuFromCurrentView() {
+      if (!isAuthenticated) {
+        syncAuthGateUI();
+        return;
+      }
       const dd = document.getElementById("theoryColorDropdown");
       if (dd) dd.classList.remove("open");
       const sel = window.getSelection();
@@ -3593,50 +4497,73 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (!dragInfo) return;
         const dx = e.clientX - dragInfo.startX;
         const dy = e.clientY - dragInfo.startY;
-        if (!dragInfo.moved && Math.hypot(dx, dy) > 4) {
+        if (!dragInfo.moved && Math.hypot(dx, dy) > 5) {
           dragInfo.moved = true;
           rookEl.classList.add("dragging");
         }
-        if (!dragInfo.moved) return;
-
-        const rect = rookEl.getBoundingClientRect();
-        const pad = 8;
-        const maxLeft = Math.max(pad, window.innerWidth - rect.width - pad);
-        const maxTop = Math.max(pad, window.innerHeight - rect.height - pad);
-        const nextLeft = Math.min(maxLeft, Math.max(pad, dragInfo.origLeft + dx));
-        const nextTop = Math.min(maxTop, Math.max(pad, dragInfo.origTop + dy));
-        rookEl.style.left = `${nextLeft}px`;
-        rookEl.style.top = `${nextTop}px`;
+        if (dragInfo.moved) {
+          const rect = rookEl.getBoundingClientRect();
+          const maxLeft = Math.max(0, window.innerWidth - rect.width);
+          const maxTop = Math.max(0, window.innerHeight - rect.height);
+          const nextLeft = Math.max(0, Math.min(maxLeft, dragInfo.origLeft + dx));
+          const nextTop = Math.max(0, Math.min(maxTop, dragInfo.origTop + dy));
+          rookEl.style.left = `${nextLeft}px`;
+          rookEl.style.top = `${nextTop}px`;
+          rookEl.style.right = "auto";
+        }
       });
 
       document.addEventListener("mouseup", () => {
         if (!dragInfo) return;
-        if (dragInfo.moved) {
-          suppressNextClick = true;
-          setTimeout(() => {
-            suppressNextClick = false;
-          }, 0);
-        }
-        rookEl.classList.remove("dragging");
+        const wasMoved = dragInfo.moved;
         dragInfo = null;
+        rookEl.classList.remove("dragging");
+        if (wasMoved) {
+          suppressNextClick = true;
+          setTimeout(() => { suppressNextClick = false; }, 0);
+        }
       });
 
       rookEl.querySelectorAll("[data-rook-section]").forEach(secEl => {
-        secEl.addEventListener("click", (e) => {
+        secEl.addEventListener("click", async (e) => {
           e.stopPropagation();
           if (suppressNextClick || isModalBlockingInteraction()) return;
           const section = secEl.getAttribute("data-rook-section");
+
           if (section === "shaft") {
-            postAction("/stockfish_move");
+            if (appScreenMode === "game") {
+              showToastMessage("Coming soon");
+              return;
+            }
+            if (gameResultInfo || state.game_over || state.game_outcome) return;
+            await postAction("/stockfish_move");
           } else if (section === "upper-cone") {
             setVoiceMode(!voiceModeActive);
           } else if (section === "upper-plinth") {
             autoRepertoireResponse = !autoRepertoireResponse;
             syncAnalysisRookResponseUI();
-            if (autoRepertoireResponse && !hasLoadedRepertoireMaterial()) {
-              showToastMessage("Auto Response ON — import a PGN or load a repertoire first");
+            if (autoRepertoireResponse) {
+              if (!hasLoadedRepertoireMaterial()) {
+                showToastMessage("Auto Response ON — import a PGN or load a repertoire first");
+              } else if (isFreeEditEnabled()) {
+                showToastMessage("Auto Response enabled (switch from Free Edit to Strict Line to auto-reply)");
+              } else {
+                const payload = await postAction("/auto_reply", {}, { bringTreeIntoView: true });
+                if (payload && payload.repertoire_ok) {
+                  if (payload.message) {
+                    showToastMessage(payload.message);
+                  }
+                  if (voiceModeActive && payload.reply_spoken) {
+                    speakComputerReply(payload.reply_spoken, payload.reply_san || "");
+                  }
+                } else if (payload && payload.message) {
+                  showToastMessage(payload.message);
+                } else {
+                  showToastMessage("Auto Response enabled");
+                }
+              }
             } else {
-              showToastMessage(autoRepertoireResponse ? "Auto Response enabled" : "Manual Response enabled");
+              showToastMessage("Manual Response enabled");
             }
           } else {
             showToastMessage("Coming soon");
@@ -3646,110 +4573,229 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     })();
 
     (function setupGameSideRooks() {
-      const boardEl = document.getElementById("board");
-      if (!boardEl) return;
+      const rooks = document.querySelectorAll(".rook-widget.game-side-rook");
+      if (!rooks.length) return;
 
-      let activeDrag = null;
-      let suppressClickForRook = null;
+      let activeCastleDrag = null;
+      let suppressCastleClick = false;
 
       function isPointerOverBoard(clientX, clientY) {
-        const rect = boardEl.getBoundingClientRect();
-        return (
-          clientX >= rect.left &&
-          clientX <= rect.right &&
-          clientY >= rect.top &&
-          clientY <= rect.bottom
-        );
+        const boardEl = document.getElementById("board");
+        if (!boardEl) return false;
+        const r = boardEl.getBoundingClientRect();
+        return clientX >= r.left - 12 && clientX <= r.right + 12 && clientY >= r.top - 12 && clientY <= r.bottom + 12;
       }
 
-      document.querySelectorAll(".rook-widget.game-side-rook").forEach(rookEl => {
-        const visualSide = rookEl.getAttribute("data-castle-side");
+      rooks.forEach(rookEl => {
+        const visualSide = rookEl.getAttribute("data-castle-side") || "left";
 
         rookEl.addEventListener("mousedown", (e) => {
           if (e.button !== 0 || appScreenMode !== "game" || isModalBlockingInteraction()) return;
-          const castleUci = getLegalCastlingUciForVisualSide(visualSide);
           const rect = rookEl.getBoundingClientRect();
-          activeDrag = {
-            el: rookEl,
+          activeCastleDrag = {
+            rookEl,
             visualSide,
-            castleUci,
-            canCastleDrag: Boolean(castleUci),
             startX: e.clientX,
             startY: e.clientY,
             origLeft: rect.left,
             origTop: rect.top,
-            width: rect.width,
-            height: rect.height,
-            startedDragging: false
+            moved: false
           };
           e.preventDefault();
         });
 
         rookEl.querySelectorAll("[data-rook-section]").forEach(secEl => {
-          secEl.addEventListener("click", (e) => {
+          secEl.addEventListener("click", async (e) => {
             e.stopPropagation();
-            if (suppressClickForRook === rookEl || isModalBlockingInteraction()) return;
-            showToastMessage("Coming soon");
+            if (suppressCastleClick || appScreenMode !== "game" || isModalBlockingInteraction()) return;
+            const castleUci = getLegalCastlingUciForVisualSide(visualSide);
+            if (castleUci) {
+              await finalizeMove(castleUci);
+            } else {
+              showToastMessage("Coming soon");
+            }
           });
         });
       });
 
       document.addEventListener("mousemove", (e) => {
-        if (!activeDrag) return;
-        const dx = e.clientX - activeDrag.startX;
-        const dy = e.clientY - activeDrag.startY;
-        if (!activeDrag.startedDragging && Math.hypot(dx, dy) > 4) {
-          if (!activeDrag.canCastleDrag) {
-            return;
-          }
-          activeDrag.startedDragging = true;
-          activeDrag.el.style.width = `${activeDrag.width}px`;
-          activeDrag.el.style.height = `${activeDrag.height}px`;
-          activeDrag.el.style.right = "auto";
-          activeDrag.el.style.left = `${activeDrag.origLeft}px`;
-          activeDrag.el.style.top = `${activeDrag.origTop}px`;
-          activeDrag.el.classList.add("dragging-castle");
-        }
-        if (!activeDrag.startedDragging) return;
+        if (!activeCastleDrag) return;
+        const dx = e.clientX - activeCastleDrag.startX;
+        const dy = e.clientY - activeCastleDrag.startY;
+        const { rookEl } = activeCastleDrag;
+        const boardEl = document.getElementById("board");
 
-        activeDrag.el.style.left = `${activeDrag.origLeft + dx}px`;
-        activeDrag.el.style.top = `${activeDrag.origTop + dy}px`;
-        boardEl.classList.toggle("castle-drop-target", isPointerOverBoard(e.clientX, e.clientY));
+        if (!activeCastleDrag.moved && Math.hypot(dx, dy) > 6) {
+          activeCastleDrag.moved = true;
+          rookEl.classList.add("dragging-castle");
+          rookEl.style.left = `${activeCastleDrag.origLeft}px`;
+          rookEl.style.top = `${activeCastleDrag.origTop}px`;
+          rookEl.style.right = "auto";
+        }
+
+        if (activeCastleDrag.moved) {
+          const rect = rookEl.getBoundingClientRect();
+          const maxLeft = Math.max(0, window.innerWidth - rect.width);
+          const maxTop = Math.max(0, window.innerHeight - rect.height);
+          const nextLeft = Math.max(0, Math.min(maxLeft, activeCastleDrag.origLeft + dx));
+          const nextTop = Math.max(0, Math.min(maxTop, activeCastleDrag.origTop + dy));
+          rookEl.style.left = `${nextLeft}px`;
+          rookEl.style.top = `${nextTop}px`;
+
+          if (boardEl) {
+            boardEl.classList.toggle("castle-drop-target", isPointerOverBoard(e.clientX, e.clientY));
+          }
+        }
       });
 
       document.addEventListener("mouseup", async (e) => {
-        if (!activeDrag) return;
-        const finished = activeDrag;
-        activeDrag = null;
-        boardEl.classList.remove("castle-drop-target");
+        if (!activeCastleDrag) return;
+        const { rookEl, visualSide, origLeft, origTop, moved } = activeCastleDrag;
+        activeCastleDrag = null;
 
-        const droppedOnBoard = finished.startedDragging && isPointerOverBoard(e.clientX, e.clientY);
-        const uciToPlay = finished.castleUci;
+        const boardEl = document.getElementById("board");
+        if (boardEl) boardEl.classList.remove("castle-drop-target");
+        rookEl.classList.remove("dragging-castle");
 
-        finished.el.classList.remove("dragging-castle");
-        finished.el.style.left = "";
-        finished.el.style.right = "";
-        finished.el.style.top = "";
-        finished.el.style.width = "";
-        finished.el.style.height = "";
+        if (moved) {
+          suppressCastleClick = true;
+          setTimeout(() => { suppressCastleClick = false; }, 0);
 
-        if (finished.startedDragging) {
-          suppressClickForRook = finished.el;
-          setTimeout(() => {
-            if (suppressClickForRook === finished.el) {
-              suppressClickForRook = null;
+          const droppedOnBoard = isPointerOverBoard(e.clientX, e.clientY);
+          rookEl.style.left = `${origLeft}px`;
+          rookEl.style.top = `${origTop}px`;
+
+          if (droppedOnBoard) {
+            const castleUci = getLegalCastlingUciForVisualSide(visualSide);
+            if (castleUci) {
+              await finalizeMove(castleUci);
+            } else {
+              showToastMessage("Castling not legal right now");
             }
-          }, 0);
-        }
-
-        if (droppedOnBoard && uciToPlay && getLegalCastlingUciForVisualSide(finished.visualSide) === uciToPlay) {
-          selectedSq = null;
-          await finalizeMove(uciToPlay);
+          }
         }
       });
     })();
 
-    function syncHighlighterDotUI() {
+    (function setupAuthorEditorDragAndResize() {
+      const drawer = document.getElementById("authorEditorDrawer");
+      const dragHeader = document.getElementById("authorDragHeader");
+      if (!drawer || !dragHeader) return;
+
+      let dragState = null;
+      let resizeState = null;
+
+      dragHeader.addEventListener("mousedown", (e) => {
+        if (authorFullscreen || e.button !== 0 || e.target.closest("button")) return;
+        const rect = drawer.getBoundingClientRect();
+        dragState = {
+          startX: e.clientX,
+          startY: e.clientY,
+          origLeft: rect.left,
+          origTop: rect.top
+        };
+        e.preventDefault();
+      });
+
+      drawer.querySelectorAll("[data-resize]").forEach(handle => {
+        handle.addEventListener("mousedown", (e) => {
+          if (authorFullscreen || e.button !== 0) return;
+          const dir = handle.getAttribute("data-resize");
+          const rect = drawer.getBoundingClientRect();
+          resizeState = {
+            dir,
+            startX: e.clientX,
+            startY: e.clientY,
+            origLeft: rect.left,
+            origTop: rect.top,
+            origWidth: rect.width,
+            origHeight: rect.height
+          };
+          e.preventDefault();
+          e.stopPropagation();
+        });
+      });
+
+      document.addEventListener("mousemove", (e) => {
+        if (dragState) {
+          const dx = e.clientX - dragState.startX;
+          const dy = e.clientY - dragState.startY;
+          const rect = drawer.getBoundingClientRect();
+          const maxLeft = Math.max(0, window.innerWidth - rect.width);
+          const maxTop = Math.max(0, window.innerHeight - rect.height);
+          drawer.style.left = `${Math.max(0, Math.min(maxLeft, dragState.origLeft + dx))}px`;
+          drawer.style.top = `${Math.max(0, Math.min(maxTop, dragState.origTop + dy))}px`;
+        } else if (resizeState) {
+          const dx = e.clientX - resizeState.startX;
+          const dy = e.clientY - resizeState.startY;
+          const { dir, origLeft, origTop, origWidth, origHeight } = resizeState;
+          const minW = 360;
+          const minH = 280;
+
+          let newLeft = origLeft;
+          let newTop = origTop;
+          let newWidth = origWidth;
+          let newHeight = origHeight;
+
+          if (dir.includes("e")) {
+            newWidth = Math.max(minW, origWidth + dx);
+          }
+          if (dir.includes("w")) {
+            const candidateW = origWidth - dx;
+            if (candidateW >= minW) {
+              newWidth = candidateW;
+              newLeft = origLeft + dx;
+            }
+          }
+          if (dir.includes("s")) {
+            newHeight = Math.max(minH, origHeight + dy);
+          }
+          if (dir.includes("n")) {
+            const candidateH = origHeight - dy;
+            if (candidateH >= minH) {
+              newHeight = candidateH;
+              newTop = origTop + dy;
+            }
+          }
+
+          drawer.style.left = `${Math.max(0, newLeft)}px`;
+          drawer.style.top = `${Math.max(0, newTop)}px`;
+          drawer.style.width = `${newWidth}px`;
+          drawer.style.height = `${newHeight}px`;
+        }
+      });
+
+      document.addEventListener("mouseup", () => {
+        dragState = null;
+        resizeState = null;
+      });
+    })();
+
+    function getCurrentLessonObject() {
+      const cat = theoryCurriculum[activeTheoryCategory];
+      if (!cat || !Array.isArray(cat.lessons) || !cat.lessons.length) return null;
+      return cat.lessons.find(l => l.id === activeTheoryLessonId) || cat.lessons[0];
+    }
+
+    function getCurrentUserLessonRecord(lessonId) {
+      const rec = userTheorySavedLessons && userTheorySavedLessons[lessonId];
+      if (!rec || typeof rec !== "object") {
+        return { highlights: [], note: "" };
+      }
+      return {
+        highlights: Array.isArray(rec.highlights) ? rec.highlights.slice() : [],
+        note: typeof rec.note === "string" ? rec.note : ""
+      };
+    }
+
+    function syncTheoryAccountBadge() {
+      const badge = document.getElementById("theoryAccountBadge");
+      if (badge) {
+        badge.textContent = `Account: ${currentUsername || "username"}`;
+      }
+    }
+
+    function syncHighlighterSwatchUI() {
       const dotBtn = document.getElementById("theoryColorDotBtn");
       if (dotBtn) {
         dotBtn.style.background = currentHighlighterColor;
@@ -3759,639 +4805,427 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       });
     }
 
-    function normalizeHighlights(rawList, lesson = null) {
-      if (!Array.isArray(rawList)) return [];
-      const out = [];
-      rawList.forEach((item, idx) => {
-        if (!item || typeof item !== "object") return;
-        const pIdx = Number(item.para_idx);
-        const start = Number(item.start);
-        const end = Number(item.end);
-        if (!Number.isInteger(pIdx) || pIdx < 0) return;
-        if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || start < 0) return;
-        let maxLen = end;
-        if (lesson && Array.isArray(lesson.paragraphs) && lesson.paragraphs[pIdx]) {
-          maxLen = lesson.paragraphs[pIdx].length;
-        }
-        const safeStart = Math.max(0, Math.min(start, maxLen));
-        const safeEnd = Math.max(safeStart, Math.min(end, maxLen));
-        if (safeEnd <= safeStart) return;
-        const hid = String(item.id || `hl_${pIdx}_${safeStart}_${safeEnd}_${idx}`);
-        const color = String(item.color || "#facc15").trim() || "#facc15";
-        out.push({ id: hid, para_idx: pIdx, start: safeStart, end: safeEnd, color });
-      });
-      return out;
+    function syncClearHighlightsButtonLabel() {
+      const btn = document.getElementById("theoryClearHlBtn");
+      if (!btn) return;
+      btn.textContent = selectedHighlightIdsForClear.length > 0 ? "Clear Highlight" : "Clear Highlights";
     }
 
-    function ensureValidTheorySelection() {
-      const catKeys = Object.keys(theoryCurriculum);
-      if (!catKeys.length) return;
-      if (!theoryCurriculum[activeTheoryCategory]) {
-        activeTheoryCategory = catKeys[0];
-      }
-      const lessons = theoryCurriculum[activeTheoryCategory].lessons || [];
-      if (!lessons.some(l => l.id === activeTheoryLessonId)) {
-        activeTheoryLessonId = lessons.length ? lessons[0].id : "";
-      }
-    }
-
-    function getCurrentTheoryLesson() {
-      ensureValidTheorySelection();
-      const cat = theoryCurriculum[activeTheoryCategory];
-      if (!cat || !Array.isArray(cat.lessons) || !cat.lessons.length) return null;
-      return cat.lessons.find(l => l.id === activeTheoryLessonId) || cat.lessons[0];
-    }
-
-    async function loadTheoryCurriculum() {
-      try {
-        const res = await fetch("/theory_curriculum");
-        const data = await res.json();
-        if (data && data.curriculum && Object.keys(data.curriculum).length) {
-          theoryCurriculum = data.curriculum;
-        }
-      } catch (e) {}
-      ensureValidTheorySelection();
-      populateTheorySelectors();
+    function setTheorySaveStatus(msg = "") {
+      const el = document.getElementById("theorySaveStatus");
+      if (el) el.textContent = msg;
     }
 
     function populateTheorySelectors() {
-      ensureValidTheorySelection();
-      const catSel = document.getElementById("theoryCategorySelect");
-      const lessonSel = document.getElementById("theoryLessonSelect");
+      const catSelect = document.getElementById("theoryCategorySelect");
+      const lessonSelect = document.getElementById("theoryLessonSelect");
+      if (!catSelect || !lessonSelect) return;
 
-      catSel.innerHTML = "";
-      Object.entries(theoryCurriculum).forEach(([key, catObj]) => {
+      const catKeys = Object.keys(theoryCurriculum);
+      if (!catKeys.includes(activeTheoryCategory)) {
+        activeTheoryCategory = catKeys[0] || "pawn_structures";
+      }
+
+      catSelect.innerHTML = "";
+      catKeys.forEach(key => {
         const opt = document.createElement("option");
         opt.value = key;
-        opt.textContent = catObj.title || key;
-        catSel.appendChild(opt);
+        opt.textContent = theoryCurriculum[key].title || key;
+        if (key === activeTheoryCategory) opt.selected = true;
+        catSelect.appendChild(opt);
       });
-      catSel.value = activeTheoryCategory;
 
-      const cat = theoryCurriculum[activeTheoryCategory];
-      const lessons = (cat && cat.lessons) || [];
-      lessonSel.innerHTML = "";
+      const currentCat = theoryCurriculum[activeTheoryCategory];
+      const lessons = (currentCat && currentCat.lessons) || [];
+      if (!lessons.some(l => l.id === activeTheoryLessonId)) {
+        activeTheoryLessonId = lessons.length ? lessons[0].id : "";
+      }
+
+      lessonSelect.innerHTML = "";
       lessons.forEach(lesson => {
         const opt = document.createElement("option");
         opt.value = lesson.id;
         opt.textContent = lesson.title;
-        lessonSel.appendChild(opt);
+        if (lesson.id === activeTheoryLessonId) opt.selected = true;
+        lessonSelect.appendChild(opt);
       });
-      if (activeTheoryLessonId) {
-        lessonSel.value = activeTheoryLessonId;
-      }
     }
 
-    function updateAuthorMetaPillsDisplay() {
-      const topicVal = document.getElementById("authorTopicTitleInput").value.trim() || "Untitled Topic";
-      const lessonVal = document.getElementById("authorLessonTitleInput").value.trim() || "Untitled Lesson";
-      const movesVal = document.getElementById("authorStoredMovesInput").value.trim() || "None";
-
-      document.getElementById("authorPillTopicVal").textContent = topicVal;
-      document.getElementById("authorPillLessonVal").textContent = lessonVal;
-      document.getElementById("authorPillMovesVal").textContent = movesVal;
+    function parseStoredSanMovesList(storedMovesStr) {
+      if (!storedMovesStr) return [];
+      const cleaned = String(storedMovesStr)
+        .replace(/\{[^}]*\}/g, " ")
+        .replace(/\([^)]*\)/g, " ")
+        .replace(/\d+\.(\.\.)?/g, " ")
+        .replace(/\b(1-0|0-1|1\/2-1\/2|\*)\b/g, " ");
+      return cleaned.trim().split(/\s+/).filter(Boolean);
     }
 
-    function setExpandedAuthorMetaField(fieldName) {
-      expandedAuthorMetaField = fieldName || null;
-
-      const map = {
-        topic: { pill: "authorPillTopic", box: "authorInlineTopicBox", input: "authorTopicTitleInput" },
-        lesson: { pill: "authorPillLesson", box: "authorInlineLessonBox", input: "authorLessonTitleInput" },
-        moves: { pill: "authorPillMoves", box: "authorInlineMovesBox", input: "authorStoredMovesInput" },
-      };
-
-      Object.entries(map).forEach(([key, ids]) => {
-        const isOpen = key === expandedAuthorMetaField;
-        document.getElementById(ids.pill).classList.toggle("active-pill", isOpen);
-        document.getElementById(ids.box).classList.toggle("open", isOpen);
-      });
-
-      updateAuthorMetaPillsDisplay();
-
-      if (expandedAuthorMetaField && map[expandedAuthorMetaField]) {
-        const inp = document.getElementById(map[expandedAuthorMetaField].input);
-        if (inp) {
-          inp.focus();
-          inp.select();
-        }
-      }
-    }
-
-    function syncAuthorExpandUI() {
-      const drawer = document.getElementById("authorEditorDrawer");
-      const expandBtn = document.getElementById("authorExpandBtn");
-      drawer.classList.toggle("fullscreen-mode", authorFullscreen);
-      expandBtn.textContent = authorFullscreen ? "Compact" : "Expand";
-    }
-
-    function syncAuthorEditorForm(forceNewLesson = false) {
-      const drawer = document.getElementById("authorEditorDrawer");
-      const toggleBtn = document.getElementById("theoryAuthorToggleBtn");
-      if (!authorModeActive) {
-        drawer.classList.remove("open");
-        setExpandedAuthorMetaField(null);
-        toggleBtn.textContent = "Author Mode";
-        toggleBtn.classList.remove("primary");
+    async function loadTheoryLessonMovesOntoBoard(lesson) {
+      if (!lesson) return;
+      const movesList = parseStoredSanMovesList(lesson.stored_moves);
+      if (!movesList.length) {
+        showToastMessage("No stored moves in this lesson");
         return;
       }
 
-      drawer.classList.add("open");
-      syncAuthorExpandUI();
-      toggleBtn.textContent = "Author Active";
-      toggleBtn.classList.add("primary");
+      await postAction("/reset", {}, { keepAutoPlay: false });
 
-      const cat = theoryCurriculum[activeTheoryCategory] || { title: "", lessons: [] };
-      document.getElementById("authorTopicTitleInput").value = cat.title || "";
-
-      if (forceNewLesson || authorDraftNewLesson) {
-        document.getElementById("authorLessonTitleInput").value = "";
-        document.getElementById("authorStoredMovesInput").value = "";
-        document.getElementById("authorParagraphsInput").value = "";
-        updateAuthorMetaPillsDisplay();
-        setExpandedAuthorMetaField("lesson");
-        return;
-      }
-
-      const lesson = getCurrentTheoryLesson();
-      document.getElementById("authorLessonTitleInput").value = lesson ? lesson.title : "";
-      document.getElementById("authorStoredMovesInput").value = lesson ? (lesson.stored_moves || "") : "";
-      document.getElementById("authorParagraphsInput").value = lesson && Array.isArray(lesson.paragraphs)
-        ? lesson.paragraphs.join("\n\n")
-        : "";
-      setExpandedAuthorMetaField(null);
-    }
-
-    (function enableAuthorWindowDragEverySideAndPreventBackgroundScroll() {
-      const drawer = document.getElementById("authorEditorDrawer");
-      const header = document.getElementById("authorDragHeader");
-      const minW = 360;
-      const minH = 280;
-      const margin = 8;
-
-      let dragState = null;
-
-      function beginDrag(mode, e) {
-        if (authorFullscreen) return;
-        const rect = drawer.getBoundingClientRect();
-        dragState = {
-          mode,
-          startX: e.clientX,
-          startY: e.clientY,
-          origLeft: rect.left,
-          origTop: rect.top,
-          origWidth: rect.width,
-          origHeight: rect.height
-        };
-        e.preventDefault();
-        e.stopPropagation();
-      }
-
-      header.addEventListener("mousedown", (e) => {
-        if (e.target && e.target.closest && e.target.closest("button")) return;
-        beginDrag("move", e);
-      });
-
-      drawer.querySelectorAll(".author-edge[data-resize]").forEach(edgeEl => {
-        edgeEl.addEventListener("mousedown", (e) => {
-          const dir = edgeEl.getAttribute("data-resize");
-          if (dir) beginDrag(`resize-${dir}`, e);
+      for (const sanToken of movesList) {
+        const res = await fetch("/move", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ room: roomName(), move: sanToken })
         });
-      });
-
-      document.addEventListener("mousemove", (e) => {
-        if (!dragState) return;
-        const dx = e.clientX - dragState.startX;
-        const dy = e.clientY - dragState.startY;
-        const maxW = Math.max(minW, window.innerWidth - margin * 2);
-        const maxH = Math.max(minH, window.innerHeight - margin * 2);
-
-        if (dragState.mode === "move") {
-          const maxLeft = Math.max(margin, window.innerWidth - dragState.origWidth - margin);
-          const maxTop = Math.max(margin, window.innerHeight - dragState.origHeight - margin);
-          const nextLeft = Math.min(maxLeft, Math.max(margin, dragState.origLeft + dx));
-          const nextTop = Math.min(maxTop, Math.max(margin, dragState.origTop + dy));
-          drawer.style.left = `${nextLeft}px`;
-          drawer.style.top = `${nextTop}px`;
-          return;
-        }
-
-        const dir = dragState.mode.replace("resize-", "");
-        let left = dragState.origLeft;
-        let top = dragState.origTop;
-        let width = dragState.origWidth;
-        let height = dragState.origHeight;
-
-        if (dir.includes("e")) {
-          width = Math.min(maxW, Math.max(minW, dragState.origWidth + dx));
-          if (left + width > window.innerWidth - margin) {
-            width = Math.max(minW, window.innerWidth - margin - left);
-          }
-        }
-        if (dir.includes("s")) {
-          height = Math.min(maxH, Math.max(minH, dragState.origHeight + dy));
-          if (top + height > window.innerHeight - margin) {
-            height = Math.max(minH, window.innerHeight - margin - top);
-          }
-        }
-        if (dir.includes("w")) {
-          const proposedLeft = dragState.origLeft + dx;
-          const proposedWidth = dragState.origWidth - dx;
-          if (proposedWidth < minW) {
-            width = minW;
-            left = dragState.origLeft + (dragState.origWidth - minW);
-          } else if (proposedLeft < margin) {
-            left = margin;
-            width = dragState.origLeft + dragState.origWidth - margin;
-          } else {
-            left = proposedLeft;
-            width = proposedWidth;
-          }
-        }
-        if (dir.includes("n")) {
-          const proposedTop = dragState.origTop + dy;
-          const proposedHeight = dragState.origHeight - dy;
-          if (proposedHeight < minH) {
-            height = minH;
-            top = dragState.origTop + (dragState.origHeight - minH);
-          } else if (proposedTop < margin) {
-            top = margin;
-            height = dragState.origTop + dragState.origHeight - margin;
-          } else {
-            top = proposedTop;
-            height = proposedHeight;
-          }
-        }
-
-        drawer.style.left = `${left}px`;
-        drawer.style.top = `${top}px`;
-        drawer.style.width = `${width}px`;
-        drawer.style.height = `${height}px`;
-      });
-
-      document.addEventListener("mouseup", () => {
-        dragState = null;
-      });
-
-      drawer.addEventListener("wheel", (e) => {
-        if (!drawer.classList.contains("open")) return;
-        const deltaY = e.deltaY || 0;
-        const deltaX = e.deltaX || 0;
-        let el = e.target;
-        let scrollTarget = null;
-
-        while (el && el !== drawer) {
-          if (el instanceof HTMLElement) {
-            const style = window.getComputedStyle(el);
-            const canScrollY = (style.overflowY === "auto" || style.overflowY === "scroll") && el.scrollHeight > el.clientHeight + 1;
-            if (canScrollY) {
-              scrollTarget = el;
-              break;
-            }
-          }
-          el = el.parentElement;
-        }
-
-        if (!scrollTarget) {
-          e.preventDefault();
-          return;
-        }
-
-        const atTop = scrollTarget.scrollTop <= 0;
-        const atBottom = scrollTarget.scrollTop + scrollTarget.clientHeight >= scrollTarget.scrollHeight - 1;
-
-        if ((deltaY < 0 && atTop) || (deltaY > 0 && atBottom) || (deltaY === 0 && deltaX !== 0)) {
-          e.preventDefault();
-        }
-      }, { passive: false });
-    })();
-
-    function getParagraphCharOffsetsFromDomNode(paraEl, targetNode, targetOffset) {
-      const walker = document.createTreeWalker(paraEl, NodeFilter.SHOW_TEXT, null);
-      let cumulative = 0;
-      let node;
-      while ((node = walker.nextNode())) {
-        const len = node.nodeValue ? node.nodeValue.length : 0;
-        if (node === targetNode) {
-          return cumulative + Math.max(0, Math.min(targetOffset, len));
-        }
-        cumulative += len;
+        if (!res.ok) break;
+        const nextPayload = await res.json();
+        if (!nextPayload || nextPayload.status !== "ok") break;
+        state = nextPayload;
       }
-      return cumulative;
+
+      await postAction("/jump_start", {}, { keepAutoPlay: false });
+      showToastMessage(`Loaded ${movesList.length} moves — use < > to step through`);
     }
 
-    function getSelectionRangeInParagraph(paraEl) {
-      const sel = window.getSelection();
-      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
-      const range = sel.getRangeAt(0);
-      if (!paraEl.contains(range.startContainer) || !paraEl.contains(range.endContainer)) {
-        return null;
+    async function jumpTheoryBoardToMoveNumber(targetMoveNum) {
+      const lesson = getCurrentLessonObject();
+      if (!lesson) return;
+      const movesList = parseStoredSanMovesList(lesson.stored_moves);
+      const clampedStep = Math.max(0, Math.min(targetMoveNum, movesList.length));
+
+      await postAction("/reset", {}, { keepAutoPlay: false });
+      for (let i = 0; i < clampedStep; i++) {
+        const res = await fetch("/move", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ room: roomName(), move: movesList[i] })
+        });
+        if (!res.ok) break;
+        const nextPayload = await res.json();
+        if (!nextPayload || nextPayload.status !== "ok") break;
+        state = nextPayload;
       }
-      const start = getParagraphCharOffsetsFromDomNode(paraEl, range.startContainer, range.startOffset);
-      const end = getParagraphCharOffsetsFromDomNode(paraEl, range.endContainer, range.endOffset);
-      const lo = Math.min(start, end);
-      const hi = Math.max(start, end);
-      if (hi <= lo) return null;
-      return { start: lo, end: hi };
+      render();
+      showToastMessage(clampedStep === 0 ? "Start position" : `Board at move ${clampedStep} (${movesList[clampedStep - 1] || ""})`);
     }
 
-    function toggleBoardSquareHighlight(sq) {
-      if (isModalBlockingInteraction()) return;
-      const normalized = String(sq || "").trim().toLowerCase();
-      if (!/^[a-h][1-8]$/.test(normalized)) return;
-      if (markedSquares.includes(normalized)) {
-        markedSquares = markedSquares.filter(s => s !== normalized);
+    function toggleTheorySquareHighlight(sqName) {
+      const normSq = String(sqName || "").toLowerCase();
+      if (!/^[a-h][1-8]$/.test(normSq)) return;
+      const idx = markedSquares.indexOf(normSq);
+      if (idx >= 0) {
+        markedSquares.splice(idx, 1);
       } else {
-        markedSquares.push(normalized);
+        markedSquares.push(normSq);
       }
       renderBoard();
-      renderTheoryContent();
+      renderTheoryLessonView();
     }
 
-    function formatSegmentWithInteractiveTokens(segText) {
-      const tokenRegex = /(?<![A-Za-z0-9])(?:\.{2,3}\s*)?(?:O-O-O|O-O|[KQRBN][a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#]?|[a-h][1-8]x[a-h][1-8](?:=[QRBN])?[+#]?|[a-h][1-8](?:-[a-h][1-8])+|[a-h][1-8])(?![A-Za-z0-9])/g;
-      let lastIdx = 0;
-      let out = "";
-      let m;
-      while ((m = tokenRegex.exec(segText)) !== null) {
-        const rawMatch = m[0];
-        const startPos = m.index;
-        if (startPos > lastIdx) {
-          out += escapeHtml(segText.slice(lastIdx, startPos));
+    function buildFormattedParagraphHtml(paraText, paraIdx, paraHighlights) {
+      const text = String(paraText || "");
+      const cuts = new Set([0, text.length]);
+      (paraHighlights || []).forEach(h => {
+        const s = Math.max(0, Math.min(text.length, Number(h.start) || 0));
+        const e = Math.max(s, Math.min(text.length, Number(h.end) || 0));
+        if (e > s) {
+          cuts.add(s);
+          cuts.add(e);
         }
-        const cleaned = rawMatch.replace(/^\.{2,3}\s*/, "").replace(/[+#]$/, "");
-        if (/^[a-h][1-8]$/i.test(cleaned)) {
-          const sqLower = cleaned.toLowerCase();
-          const isMarked = markedSquares.includes(sqLower);
-          out += `<span class="theory-sq-link${isMarked ? " sq-active" : ""}" data-sq="${escapeHtml(sqLower)}" title="Click to toggle highlight on ${escapeHtml(sqLower)}">${escapeHtml(rawMatch)}</span>`;
+      });
+
+      const sortedCuts = Array.from(cuts).sort((a, b) => a - b);
+      let outHtml = "";
+
+      for (let i = 0; i < sortedCuts.length - 1; i++) {
+        const segStart = sortedCuts[i];
+        const segEnd = sortedCuts[i + 1];
+        if (segEnd <= segStart) continue;
+
+        const segText = text.slice(segStart, segEnd);
+        const covering = (paraHighlights || []).filter(h => {
+          const s = Math.max(0, Math.min(text.length, Number(h.start) || 0));
+          const e = Math.max(s, Math.min(text.length, Number(h.end) || 0));
+          return s <= segStart && e >= segEnd;
+        });
+
+        const formattedSeg = linkifyChessTermsInSegment(segText);
+
+        if (covering.length > 0) {
+          const topHl = covering[covering.length - 1];
+          const allIdsCsv = covering.map(c => c.id).join(",");
+          const isSelectedForClear = covering.some(c => selectedHighlightIdsForClear.includes(c.id));
+          const selClass = isSelectedForClear ? " selected-for-clear" : "";
+          outHtml += `<mark class="theory-hl${selClass}" data-hl-ids="${escapeHtml(allIdsCsv)}" style="background:${escapeHtml(topHl.color)};">${formattedSeg}</mark>`;
         } else {
-          out += `<span class="theory-move-link" data-move="${escapeHtml(cleaned)}" title="Click to view ${escapeHtml(cleaned)} on the board">${escapeHtml(rawMatch)}</span>`;
+          outHtml += formattedSeg;
         }
-        lastIdx = startPos + rawMatch.length;
       }
-      if (lastIdx < segText.length) {
-        out += escapeHtml(segText.slice(lastIdx));
-      }
-      return out;
+
+      return outHtml;
     }
 
-    async function handleTheoryMoveClick(moveToken) {
-      if (isModalBlockingInteraction()) return;
-      const normalizedTarget = String(moveToken || "").trim().toLowerCase();
-      if (!normalizedTarget) return;
+    function linkifyChessTermsInSegment(segStr) {
+      const tokenRegex = /(\b(?:[KQRBN][1-8]?[a-h]?x?[a-h][1-8](?:=[QRBN])?[+#]?|[a-h]x[a-h][1-8](?:=[QRBN])?[+#]?|[a-h][1-8](?:=[QRBN])?[+#]?|O-O-O|O-O)\b|\b(?:[a-h][1-8])-(?:[a-h][1-8])\b|\b[a-h][1-8]\b)/g;
+      let result = "";
+      let lastIndex = 0;
+      let match;
 
-      const treeNodes = state.move_tree || [];
-      const exactMatch = treeNodes.find(n => String(n.san || "").replace(/[+#]$/, "").toLowerCase() === normalizedTarget);
-      if (exactMatch && exactMatch.id) {
-        await postAction("/jump_node", { node_id: exactMatch.id });
+      while ((match = tokenRegex.exec(segStr)) !== null) {
+        const matchedText = match[0];
+        const startIdx = match.index;
+        if (startIdx > lastIndex) {
+          result += escapeHtml(segStr.slice(lastIndex, startIdx));
+        }
+
+        const singleSqMatch = matchedText.match(/^([a-h][1-8])$/);
+        const moveRangeMatch = matchedText.match(/^(?:[a-h][1-8])-([a-h][1-8])$/);
+
+        if (singleSqMatch) {
+          const sq = singleSqMatch[1].toLowerCase();
+          const activeClass = markedSquares.includes(sq) ? " sq-active" : "";
+          result += `<span class="theory-sq-link${activeClass}" data-sq="${escapeHtml(sq)}" title="Click to highlight square ${escapeHtml(sq)} on board">${escapeHtml(matchedText)}</span>`;
+        } else if (moveRangeMatch) {
+          const destSq = moveRangeMatch[1].toLowerCase();
+          result += `<span class="theory-move-link" data-dest-sq="${escapeHtml(destSq)}" title="Click to highlight ${escapeHtml(destSq)} on board">${escapeHtml(matchedText)}</span>`;
+        } else {
+          result += `<span class="theory-move-link" data-san-move="${escapeHtml(matchedText)}" title="Click to play or step to ${escapeHtml(matchedText)}">${escapeHtml(matchedText)}</span>`;
+        }
+
+        lastIndex = startIdx + matchedText.length;
+      }
+
+      if (lastIndex < segStr.length) {
+        result += escapeHtml(segStr.slice(lastIndex));
+      }
+      return result;
+    }
+
+    function renderTheoryLessonView() {
+      populateTheorySelectors();
+      syncTheoryAccountBadge();
+      syncHighlighterSwatchUI();
+      syncClearHighlightsButtonLabel();
+
+      const container = document.getElementById("theoryTextContainer");
+      const noteInput = document.getElementById("theoryNoteInput");
+      if (!container) return;
+
+      const lesson = getCurrentLessonObject();
+      if (!lesson) {
+        container.innerHTML = "<p>No theory lesson available.</p>";
         return;
       }
 
-      const chainParts = normalizedTarget.split("-").filter(Boolean);
-      if (chainParts.length >= 2) {
-        const lastSq = chainParts[chainParts.length - 1];
-        const prevSq = chainParts[chainParts.length - 2];
-        const sqMatch = treeNodes.find(n => {
-          const s = String(n.san || "").replace(/[+#x]$/, "").toLowerCase();
-          return s.endsWith(lastSq) || s.includes(lastSq);
-        });
-        if (sqMatch && sqMatch.id) {
-          await postAction("/jump_node", { node_id: sqMatch.id });
-          return;
-        }
-        if (/^[a-h][1-8]$/.test(prevSq)) {
-          toggleBoardSquareHighlight(prevSq);
-        }
-        if (/^[a-h][1-8]$/.test(lastSq)) {
-          toggleBoardSquareHighlight(lastSq);
-        }
-      }
-    }
-
-    function renderTheoryContent() {
-      const lesson = getCurrentTheoryLesson();
-      if (!lesson) return;
-      const savedEntry = userTheorySavedLessons[lesson.id] || { highlights: [], note: "" };
-      const highlights = normalizeHighlights(savedEntry.highlights, lesson);
-      const container = document.getElementById("theoryTextContainer");
-      container.style.fontSize = document.getElementById("theoryFontSizeSelect").value || "1.06rem";
+      const userRec = getCurrentUserLessonRecord(lesson.id);
+      const highlights = userRec.highlights || [];
+      const paragraphs = Array.isArray(lesson.paragraphs) ? lesson.paragraphs : [];
 
       let html = `<h3>${escapeHtml(lesson.title)}</h3>`;
-      lesson.paragraphs.forEach((para, pIdx) => {
-        const paraHls = highlights
-          .filter(h => h.para_idx === pIdx)
-          .sort((a, b) => (a.start - b.start) || (b.end - a.end));
-
-        let cursor = 0;
-        let built = "";
-        paraHls.forEach(hl => {
-          if (hl.start < cursor) return;
-          if (hl.start > cursor) {
-            built += formatSegmentWithInteractiveTokens(para.slice(cursor, hl.start));
-          }
-          const snippet = para.slice(hl.start, hl.end);
-          const isSel = selectedHighlightIdsForClear.includes(hl.id);
-          const selClass = isSel ? " selected-for-clear" : "";
-          built += `<mark class="theory-hl${selClass}" data-hl-id="${escapeHtml(hl.id)}" style="background:${escapeHtml(hl.color)};">${formatSegmentWithInteractiveTokens(snippet)}</mark>`;
-          cursor = hl.end;
-        });
-        if (cursor < para.length) {
-          built += formatSegmentWithInteractiveTokens(para.slice(cursor));
-        }
-        html += `<p data-para-idx="${pIdx}">${built}</p>`;
+      paragraphs.forEach((para, pIdx) => {
+        const pHls = highlights.filter(h => Number(h.para_idx) === pIdx);
+        html += `<p data-para-idx="${pIdx}">${buildFormattedParagraphHtml(para, pIdx, pHls)}</p>`;
       });
 
       container.innerHTML = html;
 
-      container.querySelectorAll("span.theory-sq-link").forEach(sqEl => {
-        sqEl.addEventListener("click", (e) => {
-          e.stopPropagation();
-          if (isModalBlockingInteraction()) return;
-          const sqCode = sqEl.getAttribute("data-sq") || "";
-          toggleBoardSquareHighlight(sqCode);
-        });
-      });
+      if (noteInput && document.activeElement !== noteInput) {
+        noteInput.value = userRec.note || "";
+      }
+    }
 
-      container.querySelectorAll("span.theory-move-link").forEach(moveEl => {
-        moveEl.addEventListener("click", async (e) => {
-          e.stopPropagation();
-          if (isModalBlockingInteraction()) return;
-          const mv = moveEl.getAttribute("data-move") || "";
-          await handleTheoryMoveClick(mv);
-        });
-      });
+    function getOffsetsWithinParagraph(range, paraEl) {
+      const fullText = paraEl.textContent || "";
+      if (!fullText.length) return null;
 
-      container.querySelectorAll("mark.theory-hl").forEach(markEl => {
-        markEl.addEventListener("click", (e) => {
-          if (e.target && e.target.closest && (
-            e.target.closest("span.theory-move-link") ||
-            e.target.closest("span.theory-sq-link")
-          )) return;
-          e.stopPropagation();
-          if (isModalBlockingInteraction()) return;
-          const hlId = markEl.getAttribute("data-hl-id") || "";
-          if (!hlId) return;
-          if (selectedHighlightIdsForClear.includes(hlId)) {
-            selectedHighlightIdsForClear = selectedHighlightIdsForClear.filter(x => x !== hlId);
-          } else {
-            selectedHighlightIdsForClear.push(hlId);
-          }
-          renderTheoryContent();
-        });
-      });
+      const preRange = document.createRange();
+      preRange.selectNodeContents(paraEl);
+      try {
+        preRange.setEnd(range.startContainer, range.startOffset);
+      } catch (e) {
+        return null;
+      }
+      const start = preRange.toString().length;
+
+      const selRange = document.createRange();
+      selRange.selectNodeContents(paraEl);
+      try {
+        selRange.setEnd(range.endContainer, range.endOffset);
+      } catch (e) {
+        return null;
+      }
+      const end = selRange.toString().length;
+
+      const cleanStart = Math.max(0, Math.min(fullText.length, start));
+      const cleanEnd = Math.max(cleanStart, Math.min(fullText.length, end));
+      if (cleanEnd <= cleanStart) return null;
+      return { start: cleanStart, end: cleanEnd };
+    }
+
+    async function persistCurrentUserTheoryData(statusLabel = "Saved") {
+      const lesson = getCurrentLessonObject();
+      if (!lesson) return;
 
       const noteInput = document.getElementById("theoryNoteInput");
-      if (document.activeElement !== noteInput) {
-        noteInput.value = savedEntry.note || "";
-      }
-
-      document.getElementById("theoryAccountBadge").textContent = `Account: ${currentUsername}`;
-      syncAuthorEditorForm();
-    }
-
-    async function loadUserTheoryData() {
-      try {
-        const res = await fetch(`/theory_data?user=${encodeURIComponent(currentUsername)}`);
-        const data = await res.json();
-        if (data && data.lessons && typeof data.lessons === "object") {
-          userTheorySavedLessons = data.lessons;
-        } else {
-          userTheorySavedLessons = {};
-        }
-      } catch (e) {
-        userTheorySavedLessons = {};
-      }
-      selectedHighlightIdsForClear = [];
-      renderTheoryContent();
-    }
-
-    async function persistTheoryData(statusText = "Saved") {
-      const lesson = getCurrentTheoryLesson();
-      if (!lesson) return;
-      const existing = userTheorySavedLessons[lesson.id] || { highlights: [], note: "" };
-      const cleanHls = normalizeHighlights(existing.highlights, lesson);
-      const noteText = document.getElementById("theoryNoteInput").value;
+      const currentRec = getCurrentUserLessonRecord(lesson.id);
+      const noteVal = noteInput ? noteInput.value : currentRec.note;
 
       userTheorySavedLessons[lesson.id] = {
-        highlights: cleanHls,
-        note: noteText,
+        highlights: currentRec.highlights,
+        note: noteVal
       };
 
+      setTheorySaveStatus("Saving...");
       try {
         const res = await fetch("/save_theory_data", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            user: currentUsername,
+            user: currentUsername || "username",
             lesson_id: lesson.id,
-            highlights: cleanHls,
-            note: noteText,
+            highlights: currentRec.highlights,
+            note: noteVal
           })
         });
-        const data = await res.json();
-        if (data && data.lessons) {
-          userTheorySavedLessons = data.lessons;
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.lessons && typeof data.lessons === "object") {
+            userTheorySavedLessons = data.lessons;
+          }
+          setTheorySaveStatus(statusLabel);
+        } else {
+          setTheorySaveStatus("Save failed");
         }
-        document.getElementById("theorySaveStatus").textContent = statusText;
       } catch (e) {
-        document.getElementById("theorySaveStatus").textContent = "Save failed";
+        setTheorySaveStatus("Offline / error");
       }
     }
 
-    async function applyHighlightToSelection() {
-      if (isModalBlockingInteraction()) return;
-      const lesson = getCurrentTheoryLesson();
+    async function applyHighlightFromCurrentSelection() {
+      const lesson = getCurrentLessonObject();
       if (!lesson) return;
 
-      const container = document.getElementById("theoryTextContainer");
-      const paraEls = container.querySelectorAll("p[data-para-idx]");
-      let matched = null;
-
-      for (const pEl of paraEls) {
-        const rng = getSelectionRangeInParagraph(pEl);
-        if (rng) {
-          matched = {
-            para_idx: parseInt(pEl.getAttribute("data-para-idx"), 10),
-            start: rng.start,
-            end: rng.end,
-          };
-          break;
-        }
-      }
-
-      if (!matched) {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
         showTheoryPopup("Highlight not specified");
         return;
       }
 
-      const existing = userTheorySavedLessons[lesson.id] || { highlights: [], note: "" };
-      const currentHls = normalizeHighlights(existing.highlights, lesson);
-      const newId = `hl_${matched.para_idx}_${matched.start}_${matched.end}_${Date.now()}`;
-      currentHls.push({
-        id: newId,
-        para_idx: matched.para_idx,
-        start: matched.start,
-        end: matched.end,
-        color: currentHighlighterColor,
+      const container = document.getElementById("theoryTextContainer");
+      const range = sel.getRangeAt(0);
+      if (!container || !container.contains(range.commonAncestorContainer)) {
+        showTheoryPopup("Highlight not specified");
+        return;
+      }
+
+      const paraEls = Array.from(container.querySelectorAll("p[data-para-idx]"));
+      const rec = getCurrentUserLessonRecord(lesson.id);
+      let addedCount = 0;
+
+      paraEls.forEach(pEl => {
+        const pIdx = Number(pEl.getAttribute("data-para-idx"));
+        const pRange = document.createRange();
+        pRange.selectNodeContents(pEl);
+
+        const startsAfterEnd = range.compareBoundaryPoints(Range.START_TO_END, pRange) <= 0;
+        const endsBeforeStart = range.compareBoundaryPoints(Range.END_TO_START, pRange) >= 0;
+        if (startsAfterEnd || endsBeforeStart) return;
+
+        const clipped = range.cloneRange();
+        if (clipped.compareBoundaryPoints(Range.START_TO_START, pRange) < 0) {
+          clipped.setStart(pRange.startContainer, pRange.startOffset);
+        }
+        if (clipped.compareBoundaryPoints(Range.END_TO_END, pRange) > 0) {
+          clipped.setEnd(pRange.endContainer, pRange.endOffset);
+        }
+
+        const offsets = getOffsetsWithinParagraph(clipped, pEl);
+        if (offsets && offsets.end > offsets.start) {
+          const hlId = `hl_${Date.now()}_${pIdx}_${offsets.start}_${offsets.end}_${Math.random().toString(36).slice(2, 6)}`;
+          rec.highlights.push({
+            id: hlId,
+            para_idx: pIdx,
+            start: offsets.start,
+            end: offsets.end,
+            color: currentHighlighterColor
+          });
+          addedCount += 1;
+        }
       });
 
-      userTheorySavedLessons[lesson.id] = {
-        highlights: currentHls,
-        note: existing.note || "",
-      };
+      if (addedCount === 0) {
+        showTheoryPopup("Highlight not specified");
+        return;
+      }
 
-      const sel = window.getSelection();
-      if (sel && sel.removeAllRanges) sel.removeAllRanges();
-
-      renderTheoryContent();
-      await persistTheoryData("Highlight saved");
+      userTheorySavedLessons[lesson.id] = rec;
+      selectedHighlightIdsForClear = [];
+      sel.removeAllRanges();
+      renderTheoryLessonView();
+      await persistCurrentUserTheoryData("Highlight saved");
     }
 
     async function clearTheoryHighlights() {
-      if (isModalBlockingInteraction()) return;
-      const lesson = getCurrentTheoryLesson();
+      const lesson = getCurrentLessonObject();
       if (!lesson) return;
-      const existing = userTheorySavedLessons[lesson.id] || { highlights: [], note: "" };
-      const currentHls = normalizeHighlights(existing.highlights, lesson);
-
-      if (!currentHls.length) {
-        selectedHighlightIdsForClear = [];
+      const rec = getCurrentUserLessonRecord(lesson.id);
+      if (!rec.highlights.length) {
+        showToastMessage("No highlights to clear");
         return;
       }
 
       if (selectedHighlightIdsForClear.length > 0) {
-        const remaining = currentHls.filter(h => !selectedHighlightIdsForClear.includes(h.id));
-        userTheorySavedLessons[lesson.id] = {
-          highlights: remaining,
-          note: existing.note || "",
-        };
+        const removeSet = new Set(selectedHighlightIdsForClear);
+        rec.highlights = rec.highlights.filter(h => !removeSet.has(h.id));
         selectedHighlightIdsForClear = [];
-        renderTheoryContent();
-        await persistTheoryData("Selected highlight cleared");
-        return;
+        userTheorySavedLessons[lesson.id] = rec;
+        renderTheoryLessonView();
+        await persistCurrentUserTheoryData("Highlight removed");
+      } else {
+        rec.highlights = [];
+        selectedHighlightIdsForClear = [];
+        userTheorySavedLessons[lesson.id] = rec;
+        renderTheoryLessonView();
+        await persistCurrentUserTheoryData("Highlights cleared");
       }
+    }
 
-      userTheorySavedLessons[lesson.id] = {
-        highlights: [],
-        note: existing.note || "",
-      };
-      selectedHighlightIdsForClear = [];
-      renderTheoryContent();
-      await persistTheoryData("All highlights cleared");
+    async function fetchTheoryCurriculumFromServer() {
+      try {
+        const res = await fetch("/theory_curriculum", { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.curriculum && typeof data.curriculum === "object") {
+            theoryCurriculum = data.curriculum;
+            const catKeys = Object.keys(theoryCurriculum);
+            if (catKeys.length) {
+              activeTheoryCategory = catKeys[0];
+              const firstLessons = theoryCurriculum[activeTheoryCategory].lessons || [];
+              activeTheoryLessonId = firstLessons.length ? firstLessons[0].id : "";
+            }
+          }
+        }
+      } catch (e) {}
+    }
+
+    async function fetchUserTheoryDataFromServer() {
+      try {
+        const res = await fetch(`/theory_data?user=${encodeURIComponent(currentUsername || "username")}`, { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          userTheorySavedLessons = (data && data.lessons && typeof data.lessons === "object") ? data.lessons : {};
+        }
+      } catch (e) {
+        userTheorySavedLessons = {};
+      }
     }
 
     function openAuthorPinModal() {
-      if (isModalBlockingInteraction()) return;
-      if (authorModeActive) {
-        authorModeActive = false;
-        authorDraftNewLesson = false;
-        syncAuthorEditorForm();
-        return;
-      }
-      document.getElementById("authorPinInput").value = "";
+      const inp = document.getElementById("authorPinInput");
+      if (inp) inp.value = "";
       document.getElementById("authorPinModal").classList.add("open");
       syncMenuClasses();
-      setTimeout(() => document.getElementById("authorPinInput").focus(), 40);
+      setTimeout(() => { if (inp) inp.focus(); }, 30);
     }
 
     function closeAuthorPinModal() {
@@ -4399,56 +5233,134 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       syncMenuClasses();
     }
 
-    async function submitAuthorPin() {
-      const pinVal = document.getElementById("authorPinInput").value.trim();
-      if (!pinVal) {
-        showTheoryPopup("Enter Author PIN");
-        return;
-      }
-      try {
-        const res = await fetch("/verify_author_pin", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ pin: pinVal })
-        });
-        const data = await res.json();
-        if (res.ok && data.authorized) {
-          authorVerifiedPin = pinVal;
-          authorModeActive = true;
-          authorDraftNewLesson = false;
-          closeAuthorPinModal();
-          syncAuthorEditorForm();
-          showTheoryPopup("Author Mode unlocked");
-        } else {
-          showTheoryPopup(data.message || "Invalid Author PIN");
-        }
-      } catch (e) {
-        showTheoryPopup("Could not verify PIN");
+    function syncAuthorMetaPillsAndInputs() {
+      const cat = theoryCurriculum[activeTheoryCategory];
+      const lesson = getCurrentLessonObject();
+
+      const topicTitleVal = authorDraftNewLesson
+        ? (document.getElementById("authorTopicTitleInput").value || (cat ? cat.title : ""))
+        : (cat ? cat.title : "");
+      const lessonTitleVal = authorDraftNewLesson
+        ? (document.getElementById("authorLessonTitleInput").value || "")
+        : (lesson ? lesson.title : "");
+      const movesVal = authorDraftNewLesson
+        ? (document.getElementById("authorStoredMovesInput").value || "")
+        : (lesson ? (lesson.stored_moves || "") : "");
+
+      const pillTopicVal = document.getElementById("authorPillTopicVal");
+      const pillLessonVal = document.getElementById("authorPillLessonVal");
+      const pillMovesVal = document.getElementById("authorPillMovesVal");
+
+      if (pillTopicVal) pillTopicVal.textContent = topicTitleVal || "(Untitled Topic)";
+      if (pillLessonVal) pillLessonVal.textContent = lessonTitleVal || "(New Lesson Title)";
+      if (pillMovesVal) pillMovesVal.textContent = movesVal ? movesVal : "(None)";
+
+      document.querySelectorAll(".author-meta-pill").forEach(pill => {
+        pill.classList.toggle("active-pill", pill.getAttribute("data-meta-field") === expandedAuthorMetaField);
+      });
+
+      document.getElementById("authorInlineTopicBox").classList.toggle("open", expandedAuthorMetaField === "topic");
+      document.getElementById("authorInlineLessonBox").classList.toggle("open", expandedAuthorMetaField === "lesson");
+      document.getElementById("authorInlineMovesBox").classList.toggle("open", expandedAuthorMetaField === "moves");
+    }
+
+    function toggleAuthorMetaEditor(fieldName) {
+      expandedAuthorMetaField = (expandedAuthorMetaField === fieldName) ? null : fieldName;
+      syncAuthorMetaPillsAndInputs();
+      if (expandedAuthorMetaField === "topic") {
+        document.getElementById("authorTopicTitleInput").focus();
+      } else if (expandedAuthorMetaField === "lesson") {
+        document.getElementById("authorLessonTitleInput").focus();
+      } else if (expandedAuthorMetaField === "moves") {
+        document.getElementById("authorStoredMovesInput").focus();
       }
     }
 
-    async function saveAuthorCurriculum() {
-      if (!authorModeActive || !authorVerifiedPin) return;
-      const topicTitle = document.getElementById("authorTopicTitleInput").value.trim() || "Untitled Topic";
-      const lessonTitle = document.getElementById("authorLessonTitleInput").value.trim();
-      const storedMoves = document.getElementById("authorStoredMovesInput").value.trim();
-      const rawParasText = document.getElementById("authorParagraphsInput").value;
+    function populateAuthorEditorForm(newLessonBlank = false) {
+      authorDraftNewLesson = Boolean(newLessonBlank);
+      expandedAuthorMetaField = null;
+      const cat = theoryCurriculum[activeTheoryCategory];
+      const lesson = getCurrentLessonObject();
 
-      if (!lessonTitle) {
-        showTheoryPopup("Enter a lesson title");
+      document.getElementById("authorTopicTitleInput").value = cat ? cat.title : "Pawn Structures";
+      if (newLessonBlank) {
+        document.getElementById("authorLessonTitleInput").value = "";
+        document.getElementById("authorStoredMovesInput").value = "";
+        document.getElementById("authorParagraphsInput").value = "";
+      } else {
+        document.getElementById("authorLessonTitleInput").value = lesson ? lesson.title : "";
+        document.getElementById("authorStoredMovesInput").value = lesson ? (lesson.stored_moves || "") : "";
+        document.getElementById("authorParagraphsInput").value = lesson && Array.isArray(lesson.paragraphs)
+          ? lesson.paragraphs.join("\n\n")
+          : "";
+      }
+      syncAuthorMetaPillsAndInputs();
+    }
+
+    function openAuthorEditorDrawer(newLessonBlank = false) {
+      authorModeActive = true;
+      const toggleBtn = document.getElementById("theoryAuthorToggleBtn");
+      if (toggleBtn) {
+        toggleBtn.textContent = "Author: ON";
+        toggleBtn.classList.add("active-toggle");
+      }
+      populateAuthorEditorForm(newLessonBlank);
+      document.getElementById("authorEditorDrawer").classList.add("open");
+    }
+
+    function closeAuthorEditorDrawer() {
+      authorModeActive = false;
+      authorFullscreen = false;
+      expandedAuthorMetaField = null;
+      const drawer = document.getElementById("authorEditorDrawer");
+      if (drawer) {
+        drawer.classList.remove("open");
+        drawer.classList.remove("fullscreen-mode");
+      }
+      const expandBtn = document.getElementById("authorExpandBtn");
+      if (expandBtn) expandBtn.textContent = "Expand";
+      const toggleBtn = document.getElementById("theoryAuthorToggleBtn");
+      if (toggleBtn) {
+        toggleBtn.textContent = "Author Mode";
+        toggleBtn.classList.remove("active-toggle");
+      }
+    }
+
+    function toggleAuthorFullscreen() {
+      authorFullscreen = !authorFullscreen;
+      const drawer = document.getElementById("authorEditorDrawer");
+      const expandBtn = document.getElementById("authorExpandBtn");
+      if (drawer) {
+        drawer.classList.toggle("fullscreen-mode", authorFullscreen);
+      }
+      if (expandBtn) {
+        expandBtn.textContent = authorFullscreen ? "Restore" : "Expand";
+      }
+    }
+
+    async function saveSharedCurriculumFromAuthor() {
+      if (!authorVerifiedPin) {
+        openAuthorPinModal();
         return;
       }
 
-      const paragraphs = rawParasText
+      const topicTitle = document.getElementById("authorTopicTitleInput").value.trim() || "Pawn Structures";
+      const lessonTitle = document.getElementById("authorLessonTitleInput").value.trim();
+      const storedMoves = document.getElementById("authorStoredMovesInput").value.trim();
+      const rawParas = document.getElementById("authorParagraphsInput").value;
+
+      if (!lessonTitle) {
+        showToastMessage("Please enter a lesson title");
+        return;
+      }
+
+      const paragraphs = rawParas
         .split(/\n\s*\n/)
         .map(p => p.trim())
         .filter(Boolean);
       if (!paragraphs.length) {
-        const singleLines = rawParasText.split("\n").map(p => p.trim()).filter(Boolean);
-        if (singleLines.length) paragraphs.push(...singleLines);
-      }
-      if (!paragraphs.length) {
-        paragraphs.push("Lesson content coming soon.");
+        const singleLines = rawParas.split("\n").map(p => p.trim()).filter(Boolean);
+        paragraphs.push(...(singleLines.length ? singleLines : ["Lesson notes."]));
       }
 
       const nextCurr = JSON.parse(JSON.stringify(theoryCurriculum));
@@ -4458,326 +5370,191 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       nextCurr[activeTheoryCategory].title = topicTitle;
 
       const lessonsArr = nextCurr[activeTheoryCategory].lessons;
-      const slugBase = lessonTitle.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "lesson";
-
       if (authorDraftNewLesson) {
-        let candidateId = slugBase;
-        let suffix = 2;
-        const existingIds = new Set(lessonsArr.map(l => l.id));
-        while (existingIds.has(candidateId)) {
-          candidateId = `${slugBase}_${suffix}`;
-          suffix += 1;
+        const baseSlug = lessonTitle.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "lesson";
+        let uniqueId = baseSlug;
+        let counter = 2;
+        while (lessonsArr.some(l => l.id === uniqueId)) {
+          uniqueId = `${baseSlug}_${counter}`;
+          counter += 1;
         }
         lessonsArr.push({
-          id: candidateId,
+          id: uniqueId,
           title: lessonTitle,
           stored_moves: storedMoves,
-          paragraphs,
+          paragraphs
         });
-        activeTheoryLessonId = candidateId;
-        authorDraftNewLesson = false;
+        activeTheoryLessonId = uniqueId;
       } else {
         const idx = lessonsArr.findIndex(l => l.id === activeTheoryLessonId);
-        const updatedObj = {
-          id: idx >= 0 ? lessonsArr[idx].id : slugBase,
-          title: lessonTitle,
-          stored_moves: storedMoves,
-          paragraphs,
-        };
         if (idx >= 0) {
-          lessonsArr[idx] = updatedObj;
+          lessonsArr[idx] = Object.assign({}, lessonsArr[idx], {
+            title: lessonTitle,
+            stored_moves: storedMoves,
+            paragraphs
+          });
         } else {
-          lessonsArr.push(updatedObj);
-          activeTheoryLessonId = updatedObj.id;
+          const newId = lessonTitle.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "lesson";
+          lessonsArr.push({ id: newId, title: lessonTitle, stored_moves: storedMoves, paragraphs });
+          activeTheoryLessonId = newId;
         }
       }
 
+      setTheorySaveStatus("Publishing...");
       try {
         const res = await fetch("/save_theory_curriculum", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             pin: authorVerifiedPin,
-            curriculum: nextCurr,
+            curriculum: nextCurr
           })
         });
         const data = await res.json();
-        if (res.ok && data.curriculum) {
+        if (res.ok && data && data.curriculum) {
           theoryCurriculum = data.curriculum;
-          populateTheorySelectors();
-          renderTheoryContent();
-          showTheoryPopup("Shared curriculum saved");
+          authorDraftNewLesson = false;
+          renderTheoryLessonView();
+          syncAuthorMetaPillsAndInputs();
+          setTheorySaveStatus("Shared curriculum saved");
+          showToastMessage("Shared lesson saved for all users");
         } else {
-          showTheoryPopup(data.message || "Could not save curriculum");
+          setTheorySaveStatus("Save failed");
+          showToastMessage((data && data.message) || "Could not save curriculum");
         }
       } catch (e) {
-        showTheoryPopup("Error saving curriculum");
+        setTheorySaveStatus("Error");
+        showToastMessage("Network error saving curriculum");
       }
     }
 
-    async function deleteCurrentAuthorLesson() {
-      if (!authorModeActive || !authorVerifiedPin) return;
-      if (authorDraftNewLesson) {
-        authorDraftNewLesson = false;
-        syncAuthorEditorForm();
-        return;
-      }
-      const cat = theoryCurriculum[activeTheoryCategory];
-      if (!cat || !Array.isArray(cat.lessons) || cat.lessons.length <= 1) {
-        showTheoryPopup("Keep at least one lesson in a topic");
+    async function deleteCurrentLessonFromAuthor() {
+      if (!authorVerifiedPin) {
+        openAuthorPinModal();
         return;
       }
       const nextCurr = JSON.parse(JSON.stringify(theoryCurriculum));
-      nextCurr[activeTheoryCategory].lessons = nextCurr[activeTheoryCategory].lessons.filter(
-        l => l.id !== activeTheoryLessonId
-      );
-      activeTheoryLessonId = nextCurr[activeTheoryCategory].lessons[0].id;
+      const catObj = nextCurr[activeTheoryCategory];
+      if (!catObj || !Array.isArray(catObj.lessons) || catObj.lessons.length <= 1) {
+        showToastMessage("Keep at least one lesson in the topic");
+        return;
+      }
+      catObj.lessons = catObj.lessons.filter(l => l.id !== activeTheoryLessonId);
+      activeTheoryLessonId = catObj.lessons[0].id;
 
       try {
         const res = await fetch("/save_theory_curriculum", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            pin: authorVerifiedPin,
-            curriculum: nextCurr,
-          })
+          body: JSON.stringify({ pin: authorVerifiedPin, curriculum: nextCurr })
         });
         const data = await res.json();
-        if (res.ok && data.curriculum) {
+        if (res.ok && data && data.curriculum) {
           theoryCurriculum = data.curriculum;
-          populateTheorySelectors();
-          renderTheoryContent();
-          showTheoryPopup("Lesson deleted");
+          authorDraftNewLesson = false;
+          renderTheoryLessonView();
+          populateAuthorEditorForm(false);
+          showToastMessage("Lesson deleted");
         }
       } catch (e) {
-        showTheoryPopup("Could not delete lesson");
+        showToastMessage("Could not delete lesson");
       }
-    }
-
-    async function loadTheoryLessonMoves() {
-      if (isModalBlockingInteraction()) return;
-      const lesson = getCurrentTheoryLesson();
-      if (!lesson) return;
-      const movesStr = (lesson.stored_moves || "").trim();
-      await postAction("/reset");
-      if (!movesStr) {
-        showTheoryPopup("Board reset to starting position");
-        return;
-      }
-      const pgnText = `[Event "${lesson.title}"]\n[White "Theory"]\n[Black "Line"]\n\n${movesStr}`;
-      await postAction("/import_pgn", { pgn: pgnText });
-      showTheoryPopup(`Loaded moves: ${lesson.title}`);
     }
 
     async function enterTheoryMode() {
-      if (voiceModeActive) {
-        setVoiceMode(false);
-      }
       stopAutoPlay();
-      clearRematchTimer();
-      clearGameOverDelayTimer();
-      rematchWaiting = false;
-      rematchStatusMessage = "";
-      gameResultInfo = null;
-      gameOverModalOpen = false;
-      pendingPromotionMove = null;
-      selectedSq = null;
-      markedSquares = [];
-      invalidSquareFlash = null;
-      previewBoardOverride = null;
-      setGameBanner("");
-      document.getElementById("gameOverModal").classList.remove("open");
-      document.getElementById("promotionModal").classList.remove("open");
-
       hasEnteredActivity = true;
-      lastActivityMode = "theory";
       appScreenMode = "theory";
+      lastActivityMode = "theory";
       menuOverlayOpen = false;
-      flipped = false;
-
-      await postAction("/reset");
-      await loadTheoryCurriculum();
-      await loadUserTheoryData();
-      syncMenuClasses();
-      render();
-    }
-
-    function updateLandingGreeting(name) {
-      const clean = (name || "username").trim() || "username";
-      const el = document.getElementById("landingGreetingText");
-      if (el) {
-        el.textContent = `Welcome, ${clean} — what would you like to do?`;
-      }
-    }
-
-    function showLandingStep(stepName) {
-      document.getElementById("landStepMain").style.display = stepName === "main" ? "block" : "none";
-      document.getElementById("landStepSide").style.display = stepName === "side" ? "block" : "none";
-      document.getElementById("landStepOpponent").style.display = stepName === "opponent" ? "block" : "none";
-      document.getElementById("landStepTrain").style.display = stepName === "train" ? "block" : "none";
-      document.getElementById("landStepSettings").style.display = stepName === "settings" ? "block" : "none";
-    }
-
-    function applySettingsFromInputs() {
-      const inputEl = document.getElementById("landUsernameInput");
-      const rawName = (inputEl.value || "").trim() || "username";
-      currentUsername = rawName;
-      inputEl.value = currentUsername;
-      localStorage.setItem("chess_studio_username", currentUsername);
-      updateLandingGreeting(currentUsername);
-
-      const showEval = document.getElementById("landEvalToggle").checked;
-      const evalWrap = document.querySelector(".eval-wrap");
-      if (evalWrap) {
-        evalWrap.style.display = showEval ? "" : "none";
-      }
-      document.documentElement.style.setProperty("--eval-col-w", showEval ? "28px" : "0px");
-      document.documentElement.style.setProperty("--eval-gap", showEval ? "6px" : "0px");
-
-      landingAutoFlipBlack = document.getElementById("landAutoFlipBlack").checked;
-      renderTheoryContent();
-    }
-
-    async function startConfiguredGame(side, opponent) {
-      if (voiceModeActive) {
-        setVoiceMode(false);
-      }
-      stopAutoPlay();
-      clearRematchTimer();
-      clearGameOverDelayTimer();
-      rematchWaiting = false;
-      rematchStatusMessage = "";
       gameResultInfo = null;
       gameOverModalOpen = false;
-      pendingPromotionMove = null;
-      selectedSq = null;
-      markedSquares = [];
-      invalidSquareFlash = null;
-      previewBoardOverride = null;
-      setGameBanner("");
-      document.getElementById("gameOverModal").classList.remove("open");
-      document.getElementById("promotionModal").classList.remove("open");
-
-      landingChosenSide = side === "black" ? "black" : "white";
-      landingChosenOpponent = opponent === "human" ? "human" : "bot";
-      hasEnteredActivity = true;
-      lastActivityMode = "game";
-      appScreenMode = "game";
-      menuOverlayOpen = false;
-
-      flipped = landingChosenSide === "black" && landingAutoFlipBlack;
-      syncMenuClasses();
-
-      await postAction("/reset");
-
-      if (landingChosenSide === "black" && landingChosenOpponent === "bot" && !gameResultInfo && !state.game_over) {
-        await postAction("/stockfish_move");
-        checkAutomaticGameOutcome({ showFinalMoveFirst: true });
-      }
-    }
-
-    async function enterAnalysisWorkspace() {
-      stopAutoPlay();
-      clearRematchTimer();
-      clearGameOverDelayTimer();
       rematchWaiting = false;
       rematchStatusMessage = "";
-      gameResultInfo = null;
-      gameOverModalOpen = false;
-      pendingPromotionMove = null;
-      markedSquares = [];
-      invalidSquareFlash = null;
-      previewBoardOverride = null;
       setGameBanner("");
+      markedSquares = [];
+      clearGameOverDelayTimer();
+      clearRematchTimer();
       document.getElementById("gameOverModal").classList.remove("open");
-      document.getElementById("promotionModal").classList.remove("open");
-
-      hasEnteredActivity = true;
-      lastActivityMode = "analysis";
-      appScreenMode = "analysis";
-      menuOverlayOpen = false;
       syncMenuClasses();
-      render();
+
+      await fetchTheoryCurriculumFromServer();
+      await fetchUserTheoryDataFromServer();
+      renderTheoryLessonView();
+
+      const currentLesson = getCurrentLessonObject();
+      if (currentLesson && currentLesson.stored_moves) {
+        await loadTheoryLessonMovesOntoBoard(currentLesson);
+      }
     }
 
-    function getGameOverOutcomeDetails() {
-      const board = state.board || {};
-      const turn = state.turn || "w";
-      const inCheck = Boolean(state.in_check);
-      const legalMoves = state.legal_moves || [];
-      const fen = state.fen || "";
-
-      if (state.game_over) {
-        if (state.result === "1-0") {
-          return { result: "1-0", winner: "w", reason: "White wins by checkmate" };
-        }
-        if (state.result === "0-1") {
-          return { result: "0-1", winner: "b", reason: "Black wins by checkmate" };
-        }
-        if (state.result === "1/2-1/2") {
-          return { result: "1/2-1/2", winner: null, reason: "Draw" };
-        }
+    function getGameResultMessage(resultCode, winnerSide, reasonText) {
+      if (landingChosenOpponent === "human") {
+        if (resultCode === "1/2-1/2") return "Game Drawn";
+        return resultCode === "1-0" ? "White Wins" : "Black Wins";
       }
-
-      if (legalMoves.length === 0) {
-        if (inCheck) {
-          if (turn === "w") {
-            return { result: "0-1", winner: "b", reason: "Black wins by checkmate" };
-          }
-          return { result: "1-0", winner: "w", reason: "White wins by checkmate" };
-        }
-        return { result: "1/2-1/2", winner: null, reason: "Draw by stalemate" };
-      }
-
-      const fenParts = fen.split(/\s+/);
-      const halfmoveClock = fenParts.length >= 5 ? parseInt(fenParts[4], 10) : 0;
-      if (!Number.isNaN(halfmoveClock) && halfmoveClock >= 100) {
-        return { result: "1/2-1/2", winner: null, reason: "Draw by 50-move rule" };
-      }
-
-      const pieces = Object.values(board);
-      const nonKings = pieces.filter(p => p !== "K" && p !== "k");
-      if (nonKings.length === 0) {
-        return { result: "1/2-1/2", winner: null, reason: "Draw by insufficient material" };
-      }
-      if (nonKings.length === 1 && (nonKings[0] === "B" || nonKings[0] === "b" || nonKings[0] === "N" || nonKings[0] === "n")) {
-        return { result: "1/2-1/2", winner: null, reason: "Draw by insufficient material" };
-      }
-
-      return null;
+      if (resultCode === "1/2-1/2") return "Game Drawn";
+      const mySide = landingChosenSide === "black" ? "b" : "w";
+      if (winnerSide && winnerSide === mySide) return "You Won!";
+      if (winnerSide && winnerSide !== mySide) return "You Lost";
+      return reasonText || "Game Over";
     }
 
     function openGameOverModalNow() {
       if (!gameResultInfo) return;
+      const titleEl = document.getElementById("gameOverTitle");
+      const reasonEl = document.getElementById("gameOverReason");
+      const statusEl = document.getElementById("rematchStatusText");
+      const rematchBtn = document.getElementById("rematchBtn");
+      const newGameBtn = document.getElementById("newGameBtn");
+
+      titleEl.textContent = getGameResultMessage(gameResultInfo.result, gameResultInfo.winner, gameResultInfo.reason);
+      reasonEl.textContent = `${gameResultInfo.reason} (${gameResultInfo.result})`;
+
+      if (rematchWaiting) {
+        statusEl.textContent = rematchStatusMessage || "Waiting for opponent to accept rematch...";
+        rematchBtn.disabled = true;
+        newGameBtn.disabled = true;
+      } else {
+        statusEl.textContent = rematchStatusMessage || "";
+        rematchBtn.disabled = false;
+        newGameBtn.disabled = false;
+      }
+
       gameOverModalOpen = true;
-      document.getElementById("gameOverTitle").textContent =
-        gameResultInfo.winner === "w" ? "White Wins" :
-        gameResultInfo.winner === "b" ? "Black Wins" : "Game Drawn";
-      document.getElementById("gameOverReason").textContent = `${gameResultInfo.reason} (${gameResultInfo.result})`;
-      document.getElementById("rematchStatusText").textContent = rematchStatusMessage;
       document.getElementById("gameOverModal").classList.add("open");
       syncMenuClasses();
     }
 
-    function closeGameOverModalOnly() {
+    function closeGameOverModalToBoard() {
       gameOverModalOpen = false;
+      clearGameOverDelayTimer();
       document.getElementById("gameOverModal").classList.remove("open");
       syncMenuClasses();
-      renderBoard();
     }
 
     function checkAutomaticGameOutcome(options = {}) {
-      if (appScreenMode !== "game") return false;
-      if (gameResultInfo) return true;
-      const outcome = getGameOverOutcomeDetails();
-      if (!outcome) return false;
+      if (appScreenMode !== "game" || gameResultInfo) return false;
+      const hasOutcome = Boolean(state.game_over || state.game_outcome);
+      if (!hasOutcome) return false;
 
       stopAutoPlay();
-      gameResultInfo = outcome;
+      const resCode = (state.game_outcome && state.game_outcome.result) || state.result || "*";
+      const reasonText = (state.game_outcome && state.game_outcome.reason) ||
+        (state.in_check ? "Checkmate" : resCode === "1/2-1/2" ? "Draw" : "Game over");
+      let winner = (state.game_outcome && state.game_outcome.winner) || null;
+      if (!winner && (resCode === "1-0" || resCode === "0-1")) {
+        winner = resCode === "1-0" ? "w" : "b";
+      }
+
+      gameResultInfo = {
+        result: resCode,
+        winner,
+        reason: reasonText
+      };
       rematchWaiting = false;
       rematchStatusMessage = "";
-      selectedSq = null;
-      setGameBanner(`${outcome.reason} (${outcome.result})`);
+      setGameBanner(`${reasonText} (${resCode})`);
       renderBoard();
       syncMenuClasses();
 
@@ -4795,82 +5572,160 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return true;
     }
 
-    function cancelPendingRematch() {
-      clearRematchTimer();
-      rematchWaiting = false;
-      rematchStatusMessage = "";
-      const stEl = document.getElementById("rematchStatusText");
-      if (stEl) stEl.textContent = "";
-    }
-
-    function requestRematch() {
-      if (!gameResultInfo || rematchWaiting) return;
-      rematchWaiting = true;
-      rematchStatusMessage = landingChosenOpponent === "human"
-        ? "Waiting for opponent's decision..."
-        : "Starting rematch...";
-      document.getElementById("rematchStatusText").textContent = rematchStatusMessage;
-
-      clearRematchTimer();
-      const delay = landingChosenOpponent === "human" ? 1100 : 350;
-      rematchDecisionTimer = setTimeout(async () => {
-        rematchDecisionTimer = null;
-        if (!rematchWaiting || !gameResultInfo) return;
-
-        if (landingChosenOpponent === "human") {
-          const accepted = Math.random() < 0.7;
-          if (!accepted) {
-            rematchWaiting = false;
-            rematchStatusMessage = "Opponent declined rematch. Choose New Game or Main Menu.";
-            const stEl = document.getElementById("rematchStatusText");
-            if (stEl) stEl.textContent = rematchStatusMessage;
-            return;
-          }
-        }
-
-        const sideToPlay = landingChosenSide;
-        const oppToPlay = landingChosenOpponent;
-        rematchWaiting = false;
-        rematchStatusMessage = "";
-        gameResultInfo = null;
-        gameOverModalOpen = false;
-        document.getElementById("gameOverModal").classList.remove("open");
-        await startConfiguredGame(sideToPlay, oppToPlay);
-      }, delay);
-    }
-
-    async function startNewGameFromModal() {
-      cancelPendingRematch();
-      const sideToPlay = landingChosenSide;
-      const oppToPlay = landingChosenOpponent;
-      gameResultInfo = null;
-      gameOverModalOpen = false;
-      document.getElementById("gameOverModal").classList.remove("open");
-      await startConfiguredGame(sideToPlay, oppToPlay);
-    }
-
-    function returnToMainMenuFromGameOver() {
-      cancelPendingRematch();
+    async function startFreshGameSession() {
       stopAutoPlay();
       clearGameOverDelayTimer();
+      clearRematchTimer();
       gameResultInfo = null;
       gameOverModalOpen = false;
-      document.getElementById("gameOverModal").classList.remove("open");
+      rematchWaiting = false;
+      rematchStatusMessage = "";
+      lastSeenDeclinedSeq = 0;
       setGameBanner("");
-      appScreenMode = "landing";
+      pendingPromotionMove = null;
+      selectedSq = null;
+      markedSquares = [];
+      invalidSquareFlash = null;
+      previewBoardOverride = null;
+      document.getElementById("gameOverModal").classList.remove("open");
+      document.getElementById("promotionModal").classList.remove("open");
+
+      await postAction("/reset", {}, { keepAutoPlay: false });
+      await sendGameAction("reset_game");
+
+      flipped = landingAutoFlipBlack && landingChosenSide === "black";
+      renderBoard();
+      renderEval();
+
+      if (landingChosenOpponent === "bot" && landingChosenSide === "black" && state.turn === "w") {
+        await postAction("/stockfish_move", {}, { keepAutoPlay: false });
+        checkAutomaticGameOutcome({ showFinalMoveFirst: false });
+      }
+    }
+
+    async function enterGameMode(sideStr, opponentStr, options = {}) {
+      const keepExistingMoves = Boolean(options.keepExistingMoves);
+      landingChosenSide = sideStr === "black" ? "black" : "white";
+      landingChosenOpponent = opponentStr === "human" ? "human" : "bot";
+
+      hasEnteredActivity = true;
+      appScreenMode = "game";
+      lastActivityMode = "game";
       menuOverlayOpen = false;
-      showLandingStep("main");
-      updateLandingGreeting(currentUsername);
+      closeAuthorEditorDrawer();
       syncMenuClasses();
+
+      if (!keepExistingMoves) {
+        await startFreshGameSession();
+      } else {
+        flipped = landingAutoFlipBlack && landingChosenSide === "black";
+        renderBoard();
+        renderEval();
+        syncServerGameState(state, { showFinalMoveFirst: false });
+        checkAutomaticGameOutcome({ showFinalMoveFirst: false });
+      }
+    }
+
+    function enterAnalysisMode() {
+      stopAutoPlay();
+      clearGameOverDelayTimer();
+      clearRematchTimer();
+      gameResultInfo = null;
+      gameOverModalOpen = false;
+      rematchWaiting = false;
+      rematchStatusMessage = "";
+      setGameBanner("");
+      markedSquares = [];
+      document.getElementById("gameOverModal").classList.remove("open");
+
+      hasEnteredActivity = true;
+      appScreenMode = "analysis";
+      lastActivityMode = "analysis";
+      menuOverlayOpen = false;
+      syncMenuClasses();
+      render({ bringTreeIntoView: true });
+    }
+
+    function showLandingStep(step) {
+      document.getElementById("landStepMain").style.display = step === "main" ? "block" : "none";
+      document.getElementById("landStepSide").style.display = step === "side" ? "block" : "none";
+      document.getElementById("landStepOpponent").style.display = step === "opponent" ? "block" : "none";
+      document.getElementById("landStepTrain").style.display = step === "train" ? "block" : "none";
+      document.getElementById("landStepSettings").style.display = step === "settings" ? "block" : "none";
+    }
+
+    function updateLandingGreeting(name) {
+      const clean = (name || "").trim() || "username";
+      const el = document.getElementById("landingGreetingText");
+      if (el) {
+        el.textContent = `Welcome, ${clean} — what would you like to do?`;
+      }
+    }
+
+    function openLandingSettings() {
+      const accDisp = document.getElementById("landAccountNameDisplay");
+      if (accDisp) accDisp.textContent = currentUsername || "username";
+      const panelsCheckbox = document.getElementById("landPanelsToggle");
+      if (panelsCheckbox) panelsCheckbox.checked = !panelsHidden;
+      document.getElementById("landEvalToggle").checked = document.querySelector(".eval-wrap").style.display !== "none";
+      document.getElementById("landAutoFlipBlack").checked = landingAutoFlipBlack;
+      showLandingStep("settings");
+    }
+
+    function saveLandingSettings() {
+      updateLandingGreeting(currentUsername);
+      syncTheoryAccountBadge();
+
+      const panelsCheckbox = document.getElementById("landPanelsToggle");
+      if (panelsCheckbox) {
+        panelsHidden = !panelsCheckbox.checked;
+        syncPanelsVisibilityUI();
+      }
+
+      const showEval = document.getElementById("landEvalToggle").checked;
+      document.querySelector(".eval-wrap").style.display = showEval ? "" : "none";
+      landingAutoFlipBlack = document.getElementById("landAutoFlipBlack").checked;
+
+      if (appScreenMode === "theory") {
+        fetchUserTheoryDataFromServer().then(() => renderTheoryLessonView());
+      }
+    }
+
+    function getActiveBoardMap() {
+      return previewBoardOverride || state.board || {};
+    }
+
+    function isWhitePieceSymbol(sym) {
+      return Boolean(sym) && sym === sym.toUpperCase();
+    }
+
+    function isPieceOwnedByCurrentTurn(sym) {
+      if (!sym) return false;
+      const isW = isWhitePieceSymbol(sym);
+      return (state.turn === "w" && isW) || (state.turn === "b" && !isW);
+    }
+
+    function isPawnPromotionMove(fromSq, toSq) {
+      const board = getActiveBoardMap();
+      const piece = board[fromSq];
+      if (!piece || piece.toLowerCase() !== "p") return false;
+      const destRank = toSq[1];
+      if (piece === "P" && destRank === "8") return true;
+      if (piece === "p" && destRank === "1") return true;
+      return false;
     }
 
     function openPromotionModal(fromSq, toSq) {
-      pendingPromotionMove = { from: fromSq, to: toSq };
-      const isWhite = fromSq.endsWith("7");
+      const board = getActiveBoardMap();
+      const piece = board[fromSq];
+      const isWhite = piece ? isWhitePieceSymbol(piece) : (state.turn === "w");
+      pendingPromotionMove = { fromSq, toSq, isWhite };
+
       document.getElementById("promoGlyphQ").textContent = isWhite ? GLYPHS.Q : GLYPHS.q;
       document.getElementById("promoGlyphR").textContent = isWhite ? GLYPHS.R : GLYPHS.r;
       document.getElementById("promoGlyphB").textContent = isWhite ? GLYPHS.B : GLYPHS.b;
       document.getElementById("promoGlyphN").textContent = isWhite ? GLYPHS.N : GLYPHS.n;
+
       document.getElementById("promotionModal").classList.add("open");
       syncMenuClasses();
     }
@@ -4881,784 +5736,831 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       syncMenuClasses();
     }
 
-    function isPromotionMove(fromSq, toSq) {
-      const board = state.board || {};
-      const piece = board[fromSq];
-      if (!piece) return false;
-      if (piece === "P" && fromSq.endsWith("7") && toSq.endsWith("8")) return true;
-      if (piece === "p" && fromSq.endsWith("2") && toSq.endsWith("1")) return true;
-      return false;
+    function triggerInvalidSquareFeedback(sqName) {
+      if (!sqName) return;
+      invalidSquareFlash = sqName;
+      renderBoard();
+      setTimeout(() => {
+        if (invalidSquareFlash === sqName) {
+          invalidSquareFlash = null;
+          renderBoard();
+        }
+      }, 450);
     }
 
-    function toggleSection(which) {
-      if (which === "white") {
-        whiteOpen = !whiteOpen;
-        document.getElementById("whiteRepList").classList.toggle("collapsed", !whiteOpen);
-        document.getElementById("whiteRepTitle").innerHTML = `${whiteOpen ? "&#9662;" : "&#9656;"} White Repertoires`;
-      } else {
-        blackOpen = !blackOpen;
-        document.getElementById("blackRepList").classList.toggle("collapsed", !blackOpen);
-        document.getElementById("blackRepTitle").innerHTML = `${blackOpen ? "&#9662;" : "&#9656;"} Black Repertoires`;
+    function animateRevertPiece(fromSq, toSq, pieceSymbol, onDone) {
+      const boardEl = document.getElementById("board");
+      const fromEl = boardEl ? boardEl.querySelector(`.sq[data-sq="${fromSq}"]`) : null;
+      const toEl = boardEl ? boardEl.querySelector(`.sq[data-sq="${toSq}"]`) : null;
+
+      if (!fromEl || !toEl || !pieceSymbol) {
+        if (onDone) onDone();
+        return;
+      }
+
+      const rFrom = fromEl.getBoundingClientRect();
+      const rTo = toEl.getBoundingClientRect();
+
+      const ghost = document.createElement("div");
+      ghost.textContent = GLYPHS[pieceSymbol] || pieceSymbol;
+      ghost.style.position = "fixed";
+      ghost.style.left = `${rTo.left}px`;
+      ghost.style.top = `${rTo.top}px`;
+      ghost.style.width = `${rTo.width}px`;
+      ghost.style.height = `${rTo.height}px`;
+      ghost.style.display = "flex";
+      ghost.style.alignItems = "center";
+      ghost.style.justifyContent = "center";
+      ghost.style.fontSize = getComputedStyle(toEl).fontSize;
+      ghost.style.color = "#181818";
+      ghost.style.zIndex = "180";
+      ghost.style.pointerEvents = "none";
+      ghost.style.transition = "transform 220ms ease-out";
+      document.body.appendChild(ghost);
+
+      requestAnimationFrame(() => {
+        ghost.style.transform = `translate(${rFrom.left - rTo.left}px, ${rFrom.top - rTo.top}px)`;
+      });
+
+      setTimeout(() => {
+        ghost.remove();
+        if (onDone) onDone();
+      }, 235);
+    }
+
+    async function postAction(url, body = {}, opts = {}) {
+      if (!opts.keepAutoPlay) {
+        stopAutoPlay();
+      }
+      requestInFlight = true;
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(Object.assign({ room: roomName() }, body))
+        });
+        if (res.status === 401) {
+          await handleLogout();
+          return null;
+        }
+        const data = await res.json();
+        state = data;
+        if (typeof state.pgn === "string") {
+          lastExportedPgn = state.pgn;
+        }
+        selectedSq = null;
+        editingNote = false;
+        render(opts);
+        syncServerGameState(state, { showFinalMoveFirst: false });
+        return data;
+      } finally {
+        requestInFlight = false;
       }
     }
 
-    function getMoveNotationByNodeId(nodeId) {
-      const tree = state.move_tree || [];
-      const found = tree.find(n => n.id === nodeId);
-      if (!found) return null;
-      const prefix = found.color === "w" ? `${found.move_num}.` : `${found.move_num}...`;
-      return `${prefix} ${found.san}`;
-    }
+    async function finalizeMove(moveUci, opts = {}) {
+      if (isModalBlockingInteraction() || gameResultInfo || state.game_over || state.game_outcome) return;
 
-    function getActiveMoveNotation() {
-      const idx = state.move_index || 0;
-      if (idx <= 0) return null;
-      const byId = getMoveNotationByNodeId(state.node_id);
-      if (byId) return byId;
-      const hist = state.san_history || [];
-      const item = hist[idx - 1];
-      if (!item) return `Move ${idx}`;
-      const prefix = item.color === "w" ? `${item.move_num}.` : `${item.move_num}...`;
-      return `${prefix} ${item.san}`;
-    }
-
-    function syncNoteBoxUI() {
-      const noteInput = document.getElementById("noteInput");
-      const noteActionBtn = document.getElementById("noteActionBtn");
-      const cancelNoteBtn = document.getElementById("cancelNoteBtn");
-      const clearNoteBtn = document.getElementById("clearNoteBtn");
-      const moveChip = document.getElementById("noteMoveChip");
-      const hasMoveSelected = Boolean(state.node_id) && (state.move_index || 0) > 0;
-      const existingNote = (state.current_note || "").trim();
-      const moveLabel = getActiveMoveNotation();
-
-      if (moveChip) {
-        if (hasMoveSelected && moveLabel) {
-          moveChip.textContent = moveLabel;
-          moveChip.disabled = false;
-          moveChip.title = `Click to jump to ${moveLabel}`;
-        } else {
-          moveChip.textContent = "No move";
-          moveChip.disabled = true;
-          moveChip.title = "Select a move to link a note";
+      if (appScreenMode === "game") {
+        const expectedTurn = landingChosenSide === "black" ? "b" : "w";
+        if (state.turn && state.turn !== expectedTurn) {
+          return;
         }
       }
 
-      if (!hasMoveSelected) {
-        editingNote = false;
-        noteInput.value = "";
-        noteInput.readOnly = true;
-        noteInput.placeholder = "Select a move first to add or view a note...";
-        noteActionBtn.textContent = "Add Note";
-        noteActionBtn.disabled = true;
-        cancelNoteBtn.style.display = "none";
-        clearNoteBtn.style.display = "none";
+      const useRepertoirePractice = appScreenMode !== "game" && hasLoadedRepertoireMaterial() && !isFreeEditEnabled();
+
+      if (useRepertoirePractice) {
+        const boardBefore = Object.assign({}, getActiveBoardMap());
+        const fromSq = moveUci.slice(0, 2);
+        const toSq = moveUci.slice(2, 4);
+        const movedPieceSym = boardBefore[fromSq];
+
+        const optimisticBoard = Object.assign({}, boardBefore);
+        if (movedPieceSym) {
+          delete optimisticBoard[fromSq];
+          optimisticBoard[toSq] = movedPieceSym;
+        }
+        previewBoardOverride = optimisticBoard;
+        selectedSq = null;
+        renderBoard();
+
+        requestInFlight = true;
+        let payload = null;
+        try {
+          const res = await fetch("/repertoire_move", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              room: roomName(),
+              move: moveUci,
+              auto_reply: autoRepertoireResponse
+            })
+          });
+          if (res.status === 401) {
+            await handleLogout();
+            return;
+          }
+          payload = await res.json();
+        } finally {
+          requestInFlight = false;
+        }
+
+        if (payload && payload.repertoire_ok) {
+          previewBoardOverride = null;
+          state = payload;
+          if (typeof state.pgn === "string") {
+            lastExportedPgn = state.pgn;
+          }
+          editingNote = false;
+          render({ bringTreeIntoView: true, scrollMoveTree: true });
+          if (payload.message) {
+            showToastMessage(payload.message);
+          }
+          if (voiceModeActive && !opts.fromVoice && payload.reply_spoken) {
+            speakComputerReply(payload.reply_spoken, payload.reply_san || "");
+          }
+          return;
+        }
+
+        if (payload && payload.status === "out_of_repertoire") {
+          revertingInvalidMove = true;
+          invalidSquareFlash = toSq;
+          renderBoard();
+
+          animateRevertPiece(fromSq, toSq, movedPieceSym, () => {
+            previewBoardOverride = null;
+            invalidSquareFlash = null;
+            revertingInvalidMove = false;
+            renderBoard();
+            showToastMessage(payload.message || "Not in repertoire");
+          });
+          return;
+        }
+
+        previewBoardOverride = null;
+        if (payload) {
+          state = payload;
+          render({ scrollMoveTree: true });
+        }
+        triggerInvalidSquareFeedback(toSq);
         return;
       }
 
-      noteActionBtn.disabled = false;
-
-      if (editingNote) {
-        noteInput.readOnly = false;
-        noteInput.placeholder = `Write a note for ${moveLabel}...`;
-        noteActionBtn.textContent = "Save Note";
-        cancelNoteBtn.style.display = "inline-block";
-        clearNoteBtn.style.display = existingNote ? "inline-block" : "none";
-        noteInput.focus();
-      } else {
-        noteInput.readOnly = true;
-        noteInput.value = state.current_note || "";
-        noteInput.placeholder = existingNote ? "" : `No note on ${moveLabel} yet. Click Add Note.`;
-        noteActionBtn.textContent = existingNote ? "Edit Note" : "Add Note";
-        cancelNoteBtn.style.display = "none";
-        clearNoteBtn.style.display = "none";
-      }
-    }
-
-    async function handleNoteActionClick() {
-      if ((state.move_index || 0) <= 0) return;
-      if (!editingNote) {
-        editingNote = true;
-        syncNoteBoxUI();
+      const data = await postAction("/move", { move: moveUci }, { bringTreeIntoView: true, scrollMoveTree: true });
+      if (!data || data.status !== "ok") {
+        triggerInvalidSquareFeedback(moveUci.slice(2, 4));
         return;
       }
-      const text = document.getElementById("noteInput").value;
-      editingNote = false;
-      await postAction("/save_note", { note: text });
-      document.getElementById("noteStatus").textContent = "Saved";
-    }
 
-    function cancelNoteEdit() {
-      editingNote = false;
-      document.getElementById("noteStatus").textContent = "";
-      syncNoteBoxUI();
-    }
-
-    async function clearCurrentNote() {
-      if ((state.move_index || 0) <= 0) return;
-      editingNote = false;
-      document.getElementById("noteInput").value = "";
-      await postAction("/save_note", { note: "" });
-      document.getElementById("noteStatus").textContent = "Cleared";
+      if (appScreenMode === "game") {
+        const endedAfterPlayerMove = checkAutomaticGameOutcome({ showFinalMoveFirst: true });
+        if (!endedAfterPlayerMove && landingChosenOpponent === "bot" && !state.game_over) {
+          await postAction("/stockfish_move", {}, { bringTreeIntoView: true, scrollMoveTree: true });
+          checkAutomaticGameOutcome({ showFinalMoveFirst: true });
+        }
+      }
     }
 
     function renderBoard() {
       const boardEl = document.getElementById("board");
       boardEl.innerHTML = "";
 
+      const board = getActiveBoardMap();
+      const lastMove = previewBoardOverride ? [] : (state.last_move || []);
       const ranks = flipped ? [...RANKS].reverse() : RANKS;
       const files = flipped ? [...FILES].reverse() : FILES;
+
       const bottomRank = ranks[ranks.length - 1];
       const leftFile = files[0];
 
-      const board = previewBoardOverride || state.board || {};
-      const lastMove = previewBoardOverride ? [] : (state.last_move || []);
-      const activeMarked = appScreenMode === "game" ? [] : markedSquares;
-      const activeInvalid = appScreenMode === "game" ? null : invalidSquareFlash;
-
-      let kingOutcomeSq = null;
-      let kingOutcomeType = null;
-      if (appScreenMode === "game" && gameResultInfo && (gameResultInfo.winner === "w" || gameResultInfo.winner === "b")) {
-        const targetKingSymbol = gameResultInfo.winner === "w" ? "K" : "k";
-        const loserKingSymbol = gameResultInfo.winner === "w" ? "k" : "K";
-        for (const [sqKey, pieceSym] of Object.entries(board)) {
-          if (pieceSym === targetKingSymbol) {
-            kingOutcomeSq = sqKey;
-            kingOutcomeType = "win";
-            break;
-          }
-        }
-        if (!kingOutcomeSq) {
-          for (const [sqKey, pieceSym] of Object.entries(board)) {
-            if (pieceSym === loserKingSymbol) {
-              kingOutcomeSq = sqKey;
-              kingOutcomeType = "loss";
-              break;
-            }
-          }
-        }
-      }
+      const activeOutcome = gameResultInfo || state.game_outcome || null;
 
       ranks.forEach((r, rIdx) => {
         files.forEach((f, fIdx) => {
           const sq = `${f}${r}`;
           const isLight = (rIdx + fIdx) % 2 === 0;
-          const div = document.createElement("div");
-          div.className = `sq ${isLight ? "light" : "dark"}`;
-          if (lastMove.includes(sq)) div.classList.add("last-move");
-          if (activeMarked.includes(sq)) div.classList.add("marked-sq");
-          if (activeInvalid === sq) div.classList.add("invalid-sq");
-          if (selectedSq === sq && !activeMarked.includes(sq) && activeInvalid !== sq) {
-            div.classList.add("selected");
-          }
+          const el = document.createElement("div");
+          el.className = `sq ${isLight ? "light" : "dark"}`;
+          el.dataset.sq = sq;
 
-          if (f === leftFile) {
-            const rankCoord = document.createElement("span");
-            rankCoord.className = "coord-left";
-            rankCoord.textContent = r;
-            div.appendChild(rankCoord);
-          }
+          if (lastMove.includes(sq)) el.classList.add("last-move");
+          if (markedSquares.includes(sq)) el.classList.add("marked-sq");
+          if (invalidSquareFlash === sq) el.classList.add("invalid-sq");
+          if (selectedSq === sq) el.classList.add("selected");
 
           if (r === bottomRank) {
             const fileCoord = document.createElement("span");
             fileCoord.className = "coord-bottom";
             fileCoord.textContent = f;
-            div.appendChild(fileCoord);
+            el.appendChild(fileCoord);
+          }
+          if (f === leftFile) {
+            const rankCoord = document.createElement("span");
+            rankCoord.className = "coord-left";
+            rankCoord.textContent = r;
+            el.appendChild(rankCoord);
           }
 
-          const piece = board[sq];
-          if (piece) {
-            const span = document.createElement("span");
-            span.className = "piece";
-            span.textContent = GLYPHS[piece] || piece;
-            div.appendChild(span);
+          const sym = board[sq];
+          if (sym) {
+            const pieceSpan = document.createElement("span");
+            pieceSpan.className = "piece";
+            pieceSpan.textContent = GLYPHS[sym] || sym;
+            el.appendChild(pieceSpan);
+
+            if (activeOutcome && (sym === "K" || sym === "k")) {
+              const pieceSide = sym === "K" ? "w" : "b";
+              if (activeOutcome.winner === "w" || activeOutcome.winner === "b") {
+                const badge = document.createElement("span");
+                if (activeOutcome.winner === pieceSide) {
+                  badge.className = "king-outcome-badge win";
+                  badge.textContent = "\u2713";
+                  badge.title = "Winner";
+                } else {
+                  badge.className = "king-outcome-badge loss";
+                  badge.textContent = "\u2715";
+                  badge.title = "Defeated";
+                }
+                el.appendChild(badge);
+              }
+            }
           }
 
-          if (kingOutcomeSq === sq && kingOutcomeType) {
-            const badge = document.createElement("span");
-            badge.className = `king-outcome-badge ${kingOutcomeType}`;
-            badge.textContent = kingOutcomeType === "win" ? "\u2713" : "\u2717";
-            div.appendChild(badge);
-          }
+          el.onclick = async () => {
+            if (isModalBlockingInteraction() || revertingInvalidMove || gameResultInfo || state.game_over || state.game_outcome) return;
 
-          div.onclick = () => handleSquareClick(sq);
-          boardEl.appendChild(div);
+            if (appScreenMode === "game") {
+              const expectedTurn = landingChosenSide === "black" ? "b" : "w";
+              if (state.turn && state.turn !== expectedTurn) {
+                return;
+              }
+            }
+
+            if (!selectedSq) {
+              if (sym && isPieceOwnedByCurrentTurn(sym)) {
+                selectedSq = sq;
+                renderBoard();
+              } else if (sym) {
+                triggerInvalidSquareFeedback(sq);
+              }
+              return;
+            }
+
+            if (selectedSq === sq) {
+              selectedSq = null;
+              renderBoard();
+              return;
+            }
+
+            if (sym && isPieceOwnedByCurrentTurn(sym)) {
+              selectedSq = sq;
+              renderBoard();
+              return;
+            }
+
+            const fromSq = selectedSq;
+            if (isPawnPromotionMove(fromSq, sq)) {
+              const candidateUci = `${fromSq}${sq}q`;
+              const legal = state.legal_moves || [];
+              if (!legal.includes(candidateUci)) {
+                triggerInvalidSquareFeedback(sq);
+                selectedSq = null;
+                renderBoard();
+                return;
+              }
+              selectedSq = null;
+              renderBoard();
+              openPromotionModal(fromSq, sq);
+              return;
+            }
+
+            await finalizeMove(`${fromSq}${sq}`);
+          };
+
+          boardEl.appendChild(el);
         });
       });
-
-      syncGameSideRooksState();
     }
 
     function renderEval() {
       const ev = state.eval || { label: "0.0", white_pct: 50 };
       const pct = Math.max(3, Math.min(97, Number(ev.white_pct ?? 50)));
+      const evalBar = document.querySelector(".eval-bar");
+      if (evalBar) {
+        evalBar.classList.toggle("flipped", Boolean(flipped));
+      }
       document.getElementById("evalWhite").style.height = `${pct}%`;
       document.getElementById("evalLabel").textContent = ev.label || "0.0";
     }
 
-    function makeMoveChip(node) {
+    function createMoveNodeSpan(node) {
       const span = document.createElement("span");
-      const isActive = node.id === state.node_id;
-      span.className = `move-item${isActive ? " active" : ""}${node.note ? " has-note" : ""}`;
+      span.className = "move-item";
       span.dataset.nodeId = node.id;
-      const prefix = node.color === "w" ? `${node.move_num}.` : `${node.move_num}...`;
-      span.textContent = `${prefix} ${node.san}`;
-      const tipParts = [];
-      if (node.explanation) tipParts.push(node.explanation);
-      if (node.note) tipParts.push(`Note: ${node.note}`);
-      if (tipParts.length) span.title = tipParts.join(" | ");
-      span.onclick = (e) => {
+      if (node.id === state.node_id) span.classList.add("active");
+      if (node.note && node.note.trim()) span.classList.add("has-note");
+      span.textContent = node.san;
+      span.title = node.explanation || node.san;
+      span.onclick = async (e) => {
         e.stopPropagation();
-        editingNote = false;
-        postAction("/jump_node", { node_id: node.id });
+        await postAction("/jump_node", { node_id: node.id }, { bringTreeIntoView: false });
       };
       return span;
     }
 
-    function renderLineBlock(lineObj, isRootAlternative = false) {
-      const container = document.createElement("div");
-      const nodes = (lineObj && lineObj.nodes) || [];
-      if (!nodes.length) return container;
+    function renderBranchBlock(branchObj, depthLabel = "Branch") {
+      const frame = document.createElement("div");
+      frame.className = "branch-frame";
 
-      if (isRootAlternative) {
-        const frame = document.createElement("div");
-        frame.className = "branch-frame";
-        const first = nodes[0];
-        const hdr = document.createElement("div");
-        hdr.className = "branch-header";
-        hdr.innerHTML = `<span>Branch from start (${first.move_num}. ${first.san})</span>`;
+      const nodes = (branchObj && branchObj.nodes) || [];
+      if (!nodes.length) return frame;
+
+      const header = document.createElement("div");
+      header.className = "branch-header";
+
+      const firstNode = nodes[0];
+      const prefix = firstNode.color === "w" ? `${firstNode.move_num}.` : `${firstNode.move_num}...`;
+      const titleSpan = document.createElement("span");
+      titleSpan.textContent = `${depthLabel} from ${prefix} ${firstNode.san}`;
+      header.appendChild(titleSpan);
+
+      if (firstNode.parent_id) {
         const promoBtn = document.createElement("button");
         promoBtn.type = "button";
         promoBtn.className = "mini";
         promoBtn.textContent = "Promote";
-        promoBtn.title = "Make this branch the main line";
-        promoBtn.onclick = (e) => {
+        promoBtn.title = "Make this branch the main continuation here";
+        promoBtn.onclick = async (e) => {
           e.stopPropagation();
-          postAction("/promote_branch", { node_id: first.id });
+          await postAction("/promote_branch", { node_id: firstNode.id }, { bringTreeIntoView: true });
         };
-        hdr.appendChild(promoBtn);
-        frame.appendChild(hdr);
-
-        const movesRow = document.createElement("div");
-        movesRow.className = "branch-moves";
-        nodes.forEach(n => movesRow.appendChild(makeMoveChip(n)));
-        frame.appendChild(movesRow);
-
-        nodes.forEach(n => {
-          (n.branches || []).forEach(sub => {
-            frame.appendChild(renderLineBlock(sub, false));
-          });
-        });
-
-        container.appendChild(frame);
-        return container;
+        header.appendChild(promoBtn);
       }
 
-      if ((lineObj.branch_level || 0) > 0) {
-        const frame = document.createElement("div");
-        frame.className = "branch-frame";
-        const first = nodes[0];
-        const hdr = document.createElement("div");
-        hdr.className = "branch-header";
-        const prefix = first.color === "w" ? `${first.move_num}.` : `${first.move_num}...`;
-        hdr.innerHTML = `<span>Branch (${prefix} ${first.san})</span>`;
-        const promoBtn = document.createElement("button");
-        promoBtn.type = "button";
-        promoBtn.className = "mini";
-        promoBtn.textContent = "Promote";
-        promoBtn.title = "Promote this branch to main line";
-        promoBtn.onclick = (e) => {
-          e.stopPropagation();
-          postAction("/promote_branch", { node_id: first.id });
-        };
-        hdr.appendChild(promoBtn);
-        frame.appendChild(hdr);
+      frame.appendChild(header);
 
-        const movesRow = document.createElement("div");
-        movesRow.className = "branch-moves";
-        nodes.forEach(n => movesRow.appendChild(makeMoveChip(n)));
-        frame.appendChild(movesRow);
+      const movesRow = document.createElement("div");
+      movesRow.className = "branch-moves";
 
-        nodes.forEach(n => {
-          (n.branches || []).forEach(sub => {
-            frame.appendChild(renderLineBlock(sub, false));
-          });
-        });
-
-        container.appendChild(frame);
-        return container;
-      }
-
-      const pairsRow = document.createElement("div");
-      pairsRow.className = "main-pairs";
       let i = 0;
       while (i < nodes.length) {
         const cur = nodes[i];
-        const pairBox = document.createElement("span");
-        pairBox.className = "move-pair";
         if (cur.color === "w") {
+          const pair = document.createElement("span");
+          pair.className = "move-pair";
+
           const numSpan = document.createElement("span");
           numSpan.className = "move-num";
           numSpan.textContent = `${cur.move_num}.`;
-          pairBox.appendChild(numSpan);
-          pairBox.appendChild(makeMoveChip(cur));
-          if (i + 1 < nodes.length && nodes[i + 1].color === "b" && nodes[i + 1].move_num === cur.move_num) {
-            pairBox.appendChild(makeMoveChip(nodes[i + 1]));
+          pair.appendChild(numSpan);
+          pair.appendChild(createMoveNodeSpan(cur));
+
+          if (i + 1 < nodes.length && nodes[i + 1].color === "b") {
+            pair.appendChild(createMoveNodeSpan(nodes[i + 1]));
             i += 2;
           } else {
             i += 1;
           }
+          movesRow.appendChild(pair);
         } else {
+          const pair = document.createElement("span");
+          pair.className = "move-pair";
+
           const numSpan = document.createElement("span");
           numSpan.className = "move-num";
           numSpan.textContent = `${cur.move_num}...`;
-          pairBox.appendChild(numSpan);
-          pairBox.appendChild(makeMoveChip(cur));
+          pair.appendChild(numSpan);
+          pair.appendChild(createMoveNodeSpan(cur));
+          movesRow.appendChild(pair);
           i += 1;
         }
-        pairsRow.appendChild(pairBox);
       }
-      container.appendChild(pairsRow);
+
+      frame.appendChild(movesRow);
 
       nodes.forEach(n => {
-        (n.branches || []).forEach(sub => {
-          container.appendChild(renderLineBlock(sub, false));
-        });
+        if (n.branches && n.branches.length) {
+          n.branches.forEach((subBranch, idx) => {
+            const subLabel = n.branches.length > 1 ? `Sub-branch ${idx + 1}` : "Sub-branch";
+            frame.appendChild(renderBranchBlock(subBranch, subLabel));
+          });
+        }
       });
 
-      return container;
+      return frame;
     }
 
-    function renderMoves() {
+    function renderMoves(opts = {}) {
       const wrap = document.getElementById("movesWrap");
+      const prevScrollTop = wrap.scrollTop;
       wrap.innerHTML = "";
-      const structured = state.tree_structured;
 
-      if (structured && structured.main_line && (structured.main_line.nodes || []).length > 0) {
-        wrap.appendChild(renderLineBlock(structured.main_line, false));
-        (structured.root_branches || []).forEach(rb => {
-          wrap.appendChild(renderLineBlock(rb, true));
-        });
+      const treeStruct = state.tree_structured || {};
+      const mainLine = treeStruct.main_line || { nodes: [] };
+      const rootBranches = treeStruct.root_branches || [];
+      const mainNodes = mainLine.nodes || [];
+
+      const mainPairsContainer = document.createElement("div");
+      mainPairsContainer.className = "main-pairs";
+
+      let i = 0;
+      while (i < mainNodes.length) {
+        const cur = mainNodes[i];
+        if (cur.color === "w") {
+          const pair = document.createElement("span");
+          pair.className = "move-pair";
+
+          const numSpan = document.createElement("span");
+          numSpan.className = "move-num";
+          numSpan.textContent = `${cur.move_num}.`;
+          pair.appendChild(numSpan);
+          pair.appendChild(createMoveNodeSpan(cur));
+
+          if (i + 1 < mainNodes.length && mainNodes[i + 1].color === "b") {
+            pair.appendChild(createMoveNodeSpan(mainNodes[i + 1]));
+            i += 2;
+          } else {
+            i += 1;
+          }
+          mainPairsContainer.appendChild(pair);
+        } else {
+          const pair = document.createElement("span");
+          pair.className = "move-pair";
+
+          const numSpan = document.createElement("span");
+          numSpan.className = "move-num";
+          numSpan.textContent = `${cur.move_num}...`;
+          pair.appendChild(numSpan);
+          pair.appendChild(createMoveNodeSpan(cur));
+          mainPairsContainer.appendChild(pair);
+          i += 1;
+        }
+      }
+
+      if (mainPairsContainer.childNodes.length > 0) {
+        wrap.appendChild(mainPairsContainer);
+      }
+
+      mainNodes.forEach(n => {
+        if (n.branches && n.branches.length) {
+          n.branches.forEach((br, idx) => {
+            const label = n.branches.length > 1 ? `Branch ${idx + 1}` : "Branch";
+            wrap.appendChild(renderBranchBlock(br, label));
+          });
+        }
+      });
+
+      rootBranches.forEach((rb, idx) => {
+        const label = rootBranches.length > 1 ? `Opening Branch ${idx + 1}` : "Opening Branch";
+        wrap.appendChild(renderBranchBlock(rb, label));
+      });
+
+      const curIdx = state.move_index || 0;
+      const totMoves = state.total_moves || 0;
+      document.getElementById("counterLabel").textContent = `Move ${curIdx} / ${totMoves}`;
+
+      const shouldScrollInsideTree = Boolean(opts.scrollMoveTree || opts.bringTreeIntoView);
+      const activeEl = wrap.querySelector(".move-item.active");
+      const maxScroll = Math.max(0, wrap.scrollHeight - wrap.clientHeight);
+
+      if (shouldScrollInsideTree && activeEl && maxScroll > 0) {
+        const wrapRect = wrap.getBoundingClientRect();
+        const itemRect = activeEl.getBoundingClientRect();
+        const relTop = (itemRect.top - wrapRect.top) + wrap.scrollTop;
+        const relBottom = relTop + itemRect.height;
+        const viewTop = wrap.scrollTop;
+        const viewBottom = viewTop + wrap.clientHeight;
+
+        if (relTop < viewTop) {
+          wrap.scrollTop = Math.max(0, relTop - 8);
+        } else if (relBottom > viewBottom) {
+          wrap.scrollTop = Math.min(maxScroll, relBottom - wrap.clientHeight + 8);
+        } else {
+          wrap.scrollTop = Math.min(prevScrollTop, maxScroll);
+        }
       } else {
-        const placeholder = document.createElement("span");
-        placeholder.className = "badge";
-        placeholder.textContent = "No moves yet — play on the board or import PGN.";
-        wrap.appendChild(placeholder);
+        wrap.scrollTop = Math.min(prevScrollTop, maxScroll);
       }
-
-      const activeChip = wrap.querySelector(".move-item.active");
-      if (activeChip) {
-        activeChip.scrollIntoView({ block: "nearest", inline: "nearest" });
-      }
-
-      const curPly = state.move_index || 0;
-      const totPly = state.total_moves || 0;
-      document.getElementById("counterLabel").textContent = `Ply ${curPly} / ${totPly}`;
-      document.getElementById("startBtn").disabled = curPly <= 0;
-      document.getElementById("backBtn").disabled = curPly <= 0;
-      document.getElementById("forwardBtn").disabled = !state.move_tree || state.move_tree.length === 0;
-      document.getElementById("endBtn").disabled = !state.move_tree || state.move_tree.length === 0;
     }
 
-    function renderPgnCollectionBar() {
-      const bar = document.getElementById("pgnCollectionBar");
-      const sel = document.getElementById("pgnGameSelect");
-      const counter = document.getElementById("pgnCollectionCounter");
-      const prevBtn = document.getElementById("prevPgnGameBtn");
-      const nextBtn = document.getElementById("nextPgnGameBtn");
-      const heading = document.getElementById("pgnCollectionHeading");
+    function getActiveMoveChipText() {
+      const hist = state.san_history || [];
+      if (!hist.length || (state.move_index || 0) <= 0) {
+        return "No move";
+      }
+      const curItem = hist[hist.length - 1];
+      if (!curItem) return "No move";
+      const prefix = curItem.color === "w" ? `${curItem.move_num}.` : `${curItem.move_num}...`;
+      return `${prefix} ${curItem.san}`;
+    }
 
-      const games = state.pgn_games || [];
-      if (!games.length) {
-        bar.classList.remove("visible");
-        sel.innerHTML = "";
-        counter.textContent = "";
+    function renderNote() {
+      const chipBtn = document.getElementById("noteMoveChip");
+      const input = document.getElementById("noteInput");
+      const actionBtn = document.getElementById("noteActionBtn");
+      const cancelBtn = document.getElementById("cancelNoteBtn");
+      const clearBtn = document.getElementById("clearNoteBtn");
+      const status = document.getElementById("noteStatus");
+
+      const hasMove = (state.move_index || 0) > 0 && Boolean(state.node_id);
+      const savedNote = state.current_note || "";
+
+      chipBtn.textContent = getActiveMoveChipText();
+      chipBtn.disabled = !hasMove;
+
+      if (!hasMove) {
+        editingNote = false;
+        input.value = "";
+        input.readOnly = true;
+        actionBtn.textContent = "Add Note";
+        actionBtn.disabled = true;
+        cancelBtn.style.display = "none";
+        clearBtn.style.display = "none";
+        status.textContent = "Select a move";
         return;
       }
 
-      bar.classList.add("visible");
-      const repName = state.active_repertoire && state.active_repertoire.name ? state.active_repertoire.name : "";
-      heading.textContent = repName ? `${repName} Games` : "Collection Games";
+      actionBtn.disabled = false;
 
-      const activeIdx = typeof state.current_game_index === "number" && state.current_game_index >= 0
-        ? state.current_game_index
-        : 0;
-
-      sel.innerHTML = "";
-      games.forEach((g, i) => {
-        const opt = document.createElement("option");
-        opt.value = String(g.index ?? i);
-        const title = g.title || g.label || `Game ${i + 1}`;
-        opt.textContent = `${i + 1}. ${title}`;
-        if ((g.index ?? i) === activeIdx) {
-          opt.selected = true;
-        }
-        sel.appendChild(opt);
-      });
-
-      counter.textContent = `Game ${Math.min(activeIdx + 1, games.length)} of ${games.length}`;
-      prevBtn.disabled = activeIdx <= 0;
-      nextBtn.disabled = activeIdx >= games.length - 1;
+      if (editingNote) {
+        input.readOnly = false;
+        actionBtn.textContent = "Save Note";
+        cancelBtn.style.display = "inline-block";
+        clearBtn.style.display = savedNote ? "inline-block" : "none";
+        status.textContent = "Editing...";
+        input.focus();
+      } else {
+        input.value = savedNote;
+        input.readOnly = true;
+        actionBtn.textContent = savedNote ? "Edit Note" : "Add Note";
+        cancelBtn.style.display = "none";
+        clearBtn.style.display = "none";
+        status.textContent = savedNote ? "Saved" : "";
+      }
     }
 
-    function renderPgn() {
-      renderPgnCollectionBar();
+    function renderRepertoireSide(side, listId, countId, titleId, isOpen) {
+      const listEl = document.getElementById(listId);
+      const countEl = document.getElementById(countId);
+      const titleEl = document.getElementById(titleId);
+      const items = (state.repertoires && state.repertoires[side]) || [];
+      const sideLabel = side === "white" ? "White" : "Black";
 
-      const clickWrap = document.getElementById("pgnClickableMoves");
-      clickWrap.innerHTML = "";
-      const history = state.san_history || [];
-      if (!history.length) {
-        const empty = document.createElement("span");
+      countEl.textContent = String(items.length);
+      titleEl.innerHTML = `${isOpen ? "&#9662;" : "&#9656;"} ${sideLabel} Repertoires`;
+      listEl.classList.toggle("collapsed", !isOpen);
+      listEl.innerHTML = "";
+
+      if (!items.length) {
+        const empty = document.createElement("div");
         empty.className = "badge";
-        empty.textContent = "PGN moves appear here as you play or import.";
-        clickWrap.appendChild(empty);
-      } else {
-        history.forEach((m) => {
-          const chip = document.createElement("span");
-          const isCurrent = m.id === state.node_id;
-          chip.className = `move-item${isCurrent ? " active" : ""}${m.note ? " has-note" : ""}`;
-          const prefix = m.color === "w" ? `${m.move_num}.` : `${m.move_num}...`;
-          chip.textContent = `${prefix} ${m.san}`;
-          chip.onclick = () => {
-            editingNote = false;
-            postAction("/jump_node", { node_id: m.id });
-          };
-          clickWrap.appendChild(chip);
-        });
-        const activeChip = clickWrap.querySelector(".move-item.active");
-        if (activeChip) {
-          activeChip.scrollIntoView({ block: "nearest", inline: "nearest" });
-        }
+        empty.textContent = `No ${sideLabel.toLowerCase()} repertoires saved yet.`;
+        listEl.appendChild(empty);
+        return;
       }
+
+      items.forEach(item => {
+        const row = document.createElement("div");
+        row.className = "rep-item";
+
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "rep-name";
+        const gCount = item.game_count || 1;
+        nameSpan.textContent = `${item.name} (${gCount} game${gCount === 1 ? "" : "s"})`;
+        nameSpan.onclick = () => postAction("/load_repertoire", { side, name: item.name }, { bringTreeIntoView: true });
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "mini danger";
+        delBtn.textContent = "X";
+        delBtn.onclick = (e) => {
+          e.stopPropagation();
+          openConfirmModal(
+            "Delete Collection",
+            `Delete ${sideLabel} collection "${item.name}"?`,
+            "Delete",
+            () => postAction("/delete_repertoire", { side, name: item.name }),
+            "Cancel"
+          );
+        };
+
+        row.appendChild(nameSpan);
+        row.appendChild(delBtn);
+        listEl.appendChild(row);
+      });
     }
 
     function renderRepertoires() {
-      const reps = state.repertoires || { white: [], black: [] };
       const active = state.active_repertoire;
-      document.getElementById("activeRepLabel").textContent =
-        active ? `${active.side.toUpperCase()}: ${active.name}` : "Nothing selected";
-
-      ["white", "black"].forEach(side => {
-        const list = reps[side] || [];
-        document.getElementById(`${side}RepCount`).textContent = String(list.length);
-        const container = document.getElementById(`${side}RepList`);
-        container.innerHTML = "";
-        if (!list.length) {
-          const empty = document.createElement("div");
-          empty.className = "badge";
-          empty.textContent = `No ${side} collections saved yet.`;
-          container.appendChild(empty);
-          return;
+      const repInput = document.getElementById("repNameInput");
+      if (active && active.name) {
+        const gIdx = typeof state.current_game_index === "number" && state.current_game_index >= 0
+          ? ` · Game ${state.current_game_index + 1}`
+          : "";
+        document.getElementById("activeRepLabel").textContent = `${active.side}: ${active.name}${gIdx}`;
+        if (document.activeElement !== repInput) {
+          repInput.value = active.name;
         }
-        list.forEach(item => {
-          const row = document.createElement("div");
-          row.className = "rep-item";
+      } else {
+        document.getElementById("activeRepLabel").textContent = "Nothing selected";
+      }
+      renderRepertoireSide("white", "whiteRepList", "whiteRepCount", "whiteRepTitle", whiteOpen);
+      renderRepertoireSide("black", "blackRepList", "blackRepCount", "blackRepTitle", blackOpen);
+    }
 
-          const nameSpan = document.createElement("span");
-          nameSpan.className = "rep-name";
-          const gCount = item.game_count || 1;
-          nameSpan.textContent = `${item.name} (${gCount} game${gCount === 1 ? "" : "s"})`;
-          nameSpan.title = `Click to load ${side} collection '${item.name}'`;
-          nameSpan.onclick = () => {
-            autoRepertoireResponse = true;
-            syncAnalysisRookResponseUI();
-            postAction("/load_repertoire", { side, name: item.name });
-          };
+    function renderPgnClickableMoves() {
+      const wrap = document.getElementById("pgnClickableMoves");
+      const bar = document.getElementById("pgnCollectionBar");
+      const selectEl = document.getElementById("pgnGameSelect");
+      const counterEl = document.getElementById("pgnCollectionCounter");
+      const headingEl = document.getElementById("pgnCollectionHeading");
+      const prevBtn = document.getElementById("prevPgnGameBtn");
+      const nextBtn = document.getElementById("nextPgnGameBtn");
+      const saveBulkBtn = document.getElementById("saveEntireCollectionBtn");
 
-          const delBtn = document.createElement("button");
-          delBtn.type = "button";
-          delBtn.className = "mini danger";
-          delBtn.textContent = "Delete";
-          delBtn.onclick = (e) => {
-            e.stopPropagation();
-            postAction("/delete_repertoire", { side, name: item.name });
-          };
+      const games = Array.isArray(state.pgn_games) ? state.pgn_games : [];
+      const curGameIdx = typeof state.current_game_index === "number" ? state.current_game_index : 0;
 
-          row.appendChild(nameSpan);
-          row.appendChild(delBtn);
-          container.appendChild(row);
+      if (games.length > 1) {
+        bar.classList.add("visible");
+        if (headingEl) {
+          headingEl.textContent = (state.active_repertoire && state.active_repertoire.name)
+            ? `Collection: ${state.active_repertoire.name}`
+            : "Imported Collection";
+        }
+        counterEl.textContent = `Game ${curGameIdx + 1} / ${games.length}`;
+        prevBtn.disabled = curGameIdx <= 0;
+        nextBtn.disabled = curGameIdx >= games.length - 1;
+        if (saveBulkBtn) {
+          saveBulkBtn.style.display = (state.active_repertoire && state.active_repertoire.name)
+            ? "none"
+            : "block";
+        }
+
+        selectEl.innerHTML = "";
+        games.forEach((g, idx) => {
+          const opt = document.createElement("option");
+          opt.value = String(idx);
+          const lbl = g.title || g.header || `Game ${idx + 1}`;
+          opt.textContent = `${idx + 1}. ${lbl}`;
+          if (idx === curGameIdx) opt.selected = true;
+          selectEl.appendChild(opt);
         });
+      } else {
+        bar.classList.remove("visible");
+      }
+
+      wrap.innerHTML = "";
+      const hist = state.san_history || [];
+      if (!hist.length) {
+        const empty = document.createElement("span");
+        empty.className = "badge";
+        empty.textContent = "No moves yet. Import a PGN or play moves on the board.";
+        wrap.appendChild(empty);
+        return;
+      }
+
+      const activeIdx = state.move_index || 0;
+
+      hist.forEach((m, idx) => {
+        const chip = document.createElement("span");
+        chip.className = "move-item";
+        const moveStep = idx + 1;
+        if (moveStep === activeIdx) {
+          chip.classList.add("active");
+        }
+        if (m.note && m.note.trim()) chip.classList.add("has-note");
+        const prefix = m.color === "w" ? `${m.move_num}. ` : `${m.move_num}... `;
+        chip.textContent = `${prefix}${m.san}`;
+        chip.onclick = () => postAction("/jump_move", { index: moveStep });
+        wrap.appendChild(chip);
       });
     }
 
-    function render() {
+    function render(opts = {}) {
       renderBoard();
       renderEval();
-      renderMoves();
-      renderPgn();
+      renderMoves(opts);
+      renderNote();
       renderRepertoires();
-      syncNoteBoxUI();
-      syncRookShaftLabels();
-      if (appScreenMode === "theory") {
-        renderTheoryContent();
+      renderPgnClickableMoves();
+      syncAnalysisRookResponseUI();
+      syncGameSideRooksState();
+      syncDrawOfferUI();
+      if (state.message) {
+        document.getElementById("pgnStatus").textContent = state.message;
       }
     }
 
-    async function postAction(url, body = {}, options = {}) {
-      if (!options.keepAutoPlay) {
-        stopAutoPlay();
-      }
-      requestInFlight = true;
-      let res = null;
-      let payload = null;
-      try {
-        res = await fetch(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(Object.assign({ room: roomName() }, body))
-        });
-        payload = await res.json();
-      } finally {
-        requestInFlight = false;
-      }
-      if (!payload) return null;
-      state = payload;
-      if (typeof state.pgn === "string") {
-        lastExportedPgn = state.pgn;
-      }
-      if (url === "/reset" || url === "/load_repertoire" || url === "/import_pgn") {
-        editingNote = false;
-        markedSquares = [];
-        invalidSquareFlash = null;
-        previewBoardOverride = null;
-        document.getElementById("noteStatus").textContent = "";
-      }
-      render();
-      return payload;
+    document.getElementById("authTabLoginBtn").onclick = () => {
+      authModeTab = "login";
+      setAuthError("");
+      syncAuthGateUI();
+    };
+
+    document.getElementById("authTabRegisterBtn").onclick = () => {
+      authModeTab = "register";
+      setAuthError("");
+      syncAuthGateUI();
+    };
+
+    document.getElementById("authForm").onsubmit = handleAuthSubmit;
+
+    document.getElementById("landLogoutBtn").onclick = async () => {
+      await handleLogout();
+    };
+
+    function hasUnfinishedGameInProgress() {
+      const hasOutcome = Boolean(gameResultInfo || state.game_over || state.game_outcome);
+      if (hasOutcome) return false;
+      return appScreenMode === "game" || (lastActivityMode === "game" && ((state.move_index || 0) > 0 || (state.total_moves || 0) > 0));
     }
 
-    async function finalizeMove(moveUci, options = {}) {
-      if (isModalBlockingInteraction()) return;
-      if (appScreenMode === "game" && (gameResultInfo || state.game_over)) return;
-
-      if (appScreenMode === "game") {
-        const mySideChar = landingChosenSide === "black" ? "b" : "w";
-        if (state.turn !== mySideChar) {
-          return;
-        }
-        const payload = await postAction("/move", { move: moveUci });
-        if (!payload || payload.status === "illegal") {
-          return;
-        }
-        if (checkAutomaticGameOutcome({ showFinalMoveFirst: true })) {
-          return;
-        }
-        if (landingChosenOpponent === "bot" && !gameResultInfo && !state.game_over) {
-          await postAction("/stockfish_move");
-          checkAutomaticGameOutcome({ showFinalMoveFirst: true });
-        }
+    function guardLeaveActiveGame(destinationLabel, onProceed) {
+      if (!hasUnfinishedGameInProgress()) {
+        onProceed();
         return;
       }
-
-      const useRepertoirePractice = autoRepertoireResponse && hasLoadedRepertoireMaterial() && !isFreeEditEnabled();
-
-      if (useRepertoirePractice) {
-        const payload = await postAction("/repertoire_move", { move: moveUci, auto_reply: true });
-        if (payload && payload.repertoire_ok === false && payload.status === "out_of_repertoire") {
-          const targetSq = payload.revert_to || (moveUci && moveUci.length >= 4 ? moveUci.slice(2, 4) : null);
-          const fromSq = payload.revert_from || (moveUci && moveUci.length >= 2 ? moveUci.slice(0, 2) : null);
-
-          if (targetSq && fromSq) {
-            const tempBoard = Object.assign({}, state.board || {});
-            const movingPiece = tempBoard[fromSq];
-            if (movingPiece) {
-              delete tempBoard[fromSq];
-              tempBoard[targetSq] = movingPiece;
-            }
-            previewBoardOverride = tempBoard;
-          }
-
-          revertingInvalidMove = true;
-          invalidSquareFlash = targetSq;
-          renderBoard();
-          showToastMessage("Not in repertoire");
-
-          if (options.fromVoice) {
-            speakComputerReply("Not in repertoire");
-          }
-
-          setTimeout(() => {
-            invalidSquareFlash = null;
-            previewBoardOverride = null;
-            revertingInvalidMove = false;
-            renderBoard();
-          }, 520);
-        } else if (payload && payload.message) {
-          showToastMessage(payload.message);
-        }
-        return;
-      }
-
-      await postAction("/move", { move: moveUci });
+      openConfirmModal(
+        "Leave Active Game?",
+        `You currently have an active game in progress. Leaving to ${destinationLabel} will exit your active game view. Continue?`,
+        "Continue",
+        async () => {
+          await onProceed();
+        },
+        "Stay in Game"
+      );
     }
-
-    async function handleSquareClick(sq) {
-      if (isModalBlockingInteraction() || revertingInvalidMove) return;
-      if (appScreenMode === "game" && (gameResultInfo || state.game_over)) return;
-
-      if (appScreenMode === "game") {
-        const mySideChar = landingChosenSide === "black" ? "b" : "w";
-        if (state.turn !== mySideChar) {
-          return;
-        }
-      }
-
-      const board = state.board || {};
-      const piece = board[sq];
-      const isWhitePiece = piece && piece === piece.toUpperCase();
-      const isBlackPiece = piece && piece === piece.toLowerCase();
-      const isTurnPiece = (state.turn === "w" && isWhitePiece) || (state.turn === "b" && isBlackPiece);
-
-      if (!selectedSq) {
-        if (isTurnPiece) {
-          selectedSq = sq;
-          renderBoard();
-        }
-        return;
-      }
-
-      if (selectedSq === sq) {
-        selectedSq = null;
-        renderBoard();
-        return;
-      }
-
-      if (isTurnPiece) {
-        selectedSq = sq;
-        renderBoard();
-        return;
-      }
-
-      const fromSq = selectedSq;
-      selectedSq = null;
-      renderBoard();
-
-      if (isPromotionMove(fromSq, sq)) {
-        openPromotionModal(fromSq, sq);
-        return;
-      }
-
-      await finalizeMove(`${fromSq}${sq}`);
-    }
-
-    document.querySelectorAll(".promo-btn").forEach(btn => {
-      btn.onclick = async () => {
-        if (!pendingPromotionMove) return;
-        const promo = btn.getAttribute("data-promo") || "q";
-        const moveUci = `${pendingPromotionMove.from}${pendingPromotionMove.to}${promo}`;
-        closePromotionModal();
-        await finalizeMove(moveUci);
-      };
-    });
-
-    document.getElementById("cancelPromoBtn").onclick = () => {
-      closePromotionModal();
-    };
-
-    document.getElementById("closeGameOverXBtn").onclick = () => {
-      closeGameOverModalOnly();
-    };
-
-    document.getElementById("rematchBtn").onclick = () => {
-      requestRematch();
-    };
-
-    document.getElementById("newGameBtn").onclick = () => {
-      startNewGameFromModal();
-    };
-
-    document.getElementById("gameOverMainMenuBtn").onclick = () => {
-      returnToMainMenuFromGameOver();
-    };
-
-    document.getElementById("confirmPrimaryBtn").onclick = async () => {
-      const cb = confirmActionCallback;
-      closeConfirmModal();
-      if (cb) await cb();
-    };
-
-    document.getElementById("confirmSecondaryBtn").onclick = async () => {
-      const cb = confirmSecondaryCallback;
-      closeConfirmModal();
-      if (cb) await cb();
-    };
 
     document.getElementById("landPlayGameBtn").onclick = () => {
-      showLandingStep("side");
+      guardLeaveActiveGame("Play Game", () => showLandingStep("side"));
     };
+    document.getElementById("landAnalysisBtn").onclick = () => {
+      guardLeaveActiveGame("Analysis", () => enterAnalysisMode());
+    };
+    document.getElementById("landTrainBtn").onclick = () => {
+      guardLeaveActiveGame("Train", () => showLandingStep("train"));
+    };
+    document.getElementById("landSettingsBtn").onclick = () => {
+      openLandingSettings();
+    };
+
+    document.querySelectorAll("[data-back]").forEach(btn => {
+      btn.onclick = () => showLandingStep(btn.getAttribute("data-back"));
+    });
 
     document.getElementById("landSideWhiteBtn").onclick = () => {
       landingChosenSide = "white";
-      document.getElementById("landOpponentTitle").textContent = "Play With (White)";
+      document.getElementById("landOpponentTitle").textContent = "Play as White";
       showLandingStep("opponent");
     };
 
     document.getElementById("landSideBlackBtn").onclick = () => {
       landingChosenSide = "black";
-      document.getElementById("landOpponentTitle").textContent = "Play With (Black)";
+      document.getElementById("landOpponentTitle").textContent = "Play as Black";
       showLandingStep("opponent");
     };
 
-    document.getElementById("landOppHumanBtn").onclick = () => {
-      startConfiguredGame(landingChosenSide, "human");
-    };
+    document.getElementById("landOppHumanBtn").onclick = () => enterGameMode(landingChosenSide, "human");
+    document.getElementById("landOppSfBtn").onclick = () => enterGameMode(landingChosenSide, "bot");
 
-    document.getElementById("landOppSfBtn").onclick = () => {
-      startConfiguredGame(landingChosenSide, "bot");
-    };
-
-    document.getElementById("landTrainBtn").onclick = () => {
-      showLandingStep("train");
-    };
-
-    document.getElementById("landTrainRepBtn").onclick = async () => {
+    document.getElementById("landTrainRepBtn").onclick = () => {
       autoRepertoireResponse = true;
-      syncAnalysisRookResponseUI();
-      await enterAnalysisWorkspace();
-      showToastMessage("Repertoire practice ready — load a repertoire or import PGN");
+      enterAnalysisMode();
+      showToastMessage("Repertoire Practice ready — Auto Response ON");
     };
 
     document.getElementById("landTrainTheoryBtn").onclick = async () => {
       await enterTheoryMode();
     };
 
-    document.getElementById("landAnalysisBtn").onclick = () => {
-      enterAnalysisWorkspace();
-    };
-
-    document.getElementById("landSettingsBtn").onclick = () => {
-      document.getElementById("landUsernameInput").value = currentUsername;
-      document.getElementById("landAutoFlipBlack").checked = landingAutoFlipBlack;
-      showLandingStep("settings");
-    };
-
     document.getElementById("landSettingsBackBtn").onclick = () => {
-      applySettingsFromInputs();
+      saveLandingSettings();
       showLandingStep("main");
     };
 
-    document.getElementById("landSettingsDoneBtn").onclick = async () => {
-      const prevUser = currentUsername;
-      applySettingsFromInputs();
-      showLandingStep("main");
-      if (appScreenMode === "theory" && prevUser !== currentUsername) {
-        await loadUserTheoryData();
+    document.getElementById("landSettingsDoneBtn").onclick = () => {
+      saveLandingSettings();
+      if (menuOverlayOpen) {
+        closeMenuOverlay();
+      } else {
+        showLandingStep("main");
       }
     };
 
-    document.querySelectorAll("[data-back='main']").forEach(btn => {
-      btn.onclick = () => showLandingStep("main");
-    });
-    document.querySelectorAll("[data-back='side']").forEach(btn => {
-      btn.onclick = () => showLandingStep("side");
-    });
-
     document.getElementById("openLandingBtn").onclick = () => {
-      openMenuFromCurrentView();
-    };
-
-    document.getElementById("theoryMenuBtn").onclick = () => {
-      openMenuFromCurrentView();
+      if (!isAuthenticated) {
+        syncAuthGateUI();
+        return;
+      }
+      if (appScreenMode === "landing" && !menuOverlayOpen) {
+        updateLandingGreeting(currentUsername);
+        showLandingStep("main");
+        syncMenuClasses();
+      } else {
+        openMenuFromCurrentView();
+      }
     };
 
     document.getElementById("closeMenuXBtn").onclick = () => {
@@ -5669,310 +6571,201 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       openMenuFromCurrentView();
     };
 
-    document.getElementById("drawGameBtn").onclick = () => {
-      if (!isGameCurrentlyActive()) return;
+    document.getElementById("theoryMenuBtn").onclick = () => {
+      openMenuFromCurrentView();
+    };
+
+    document.getElementById("exitGameBtn").onclick = () => {
+      if (appScreenMode !== "game" || gameResultInfo) return;
+      const resigningSide = landingChosenSide === "black" ? "b" : "w";
+      const winnerSide = resigningSide === "w" ? "b" : "w";
+      const resCode = resigningSide === "w" ? "0-1" : "1-0";
+      const reasonText = resigningSide === "w" ? "White resigned — Black wins" : "Black resigned — White wins";
+      const opponentName = landingChosenOpponent === "human"
+        ? (winnerSide === "w" ? "White" : "Black")
+        : "your opponent";
+
       openConfirmModal(
-        "Offer / Declare Draw",
-        "End this game as a draw (1/2 - 1/2)?",
-        "Declare Draw",
-        () => {
+        "Confirm Resignation",
+        `If you resign, ${opponentName} will win the game. Are you sure you want to resign?`,
+        "Resign",
+        async () => {
+          if (appScreenMode !== "game" || gameResultInfo) return;
+          await sendGameAction("resign", { side: resigningSide });
+
           stopAutoPlay();
-          gameResultInfo = { result: "1/2-1/2", winner: null, reason: "Game drawn by agreement" };
+          gameResultInfo = {
+            result: resCode,
+            winner: winnerSide,
+            reason: reasonText
+          };
           rematchWaiting = false;
           rematchStatusMessage = "";
-          selectedSq = null;
-          setGameBanner("Game drawn by agreement (1/2-1/2)");
+          setGameBanner(`${reasonText} (${resCode})`);
+          renderBoard();
+          syncMenuClasses();
           openGameOverModalNow();
         },
         "Cancel"
       );
+    };
+
+    document.getElementById("drawGameBtn").onclick = () => {
+      if (appScreenMode !== "game" || gameResultInfo) return;
+      const mySide = getMyGameSideChar();
+      const senderLabel = mySide === "w" ? "White" : "Black";
+
+      openConfirmModal(
+        "Offer Draw",
+        "Offering a draw proposes ending the active game as a draw (1/2-1/2). Do you want to offer a draw now?",
+        "Offer Draw",
+        async () => {
+          if (appScreenMode !== "game" || gameResultInfo) return;
+          await sendGameAction("offer_draw", { side: mySide });
+          showToastMessage(`${senderLabel} offered a draw`);
+        },
+        "Cancel"
+      );
+    };
+
+    document.getElementById("acceptDrawBtn").onclick = async () => {
+      if (appScreenMode !== "game" || gameResultInfo) return;
+      await sendGameAction("accept_draw", { side: getMyGameSideChar() });
+      stopAutoPlay();
+      gameResultInfo = {
+        result: "1/2-1/2",
+        winner: null,
+        reason: "Game drawn by agreement"
+      };
+      rematchWaiting = false;
+      rematchStatusMessage = "";
+      setGameBanner("Game drawn by agreement (1/2-1/2)");
+      renderBoard();
+      syncMenuClasses();
+      openGameOverModalNow();
+    };
+
+    document.getElementById("declineDrawBtn").onclick = async () => {
+      if (appScreenMode !== "game" || gameResultInfo) return;
+      await sendGameAction("decline_draw", { side: getMyGameSideChar() });
+      syncDrawOfferUI();
+      showToastMessage("Draw offer declined");
     };
 
     document.getElementById("newGameBarBtn").onclick = () => {
       if (appScreenMode !== "game") return;
+      const hasActiveGame = !gameResultInfo && !state.game_over && !state.game_outcome && ((state.move_index || 0) > 0 || (state.total_moves || 0) > 0);
+      if (!hasActiveGame) {
+        startFreshGameSession();
+        return;
+      }
       openConfirmModal(
-        "Start New Game",
-        "Start a fresh game with your current side and opponent settings?",
+        "Start New Game?",
+        "Starting a new game will abandon your current active game and reset the board. Are you sure you want to start a new game?",
         "New Game",
-        () => startNewGameFromModal(),
-        "Cancel"
-      );
-    };
-
-    document.getElementById("exitGameBtn").onclick = () => {
-      if (!isGameCurrentlyActive()) return;
-      openConfirmModal(
-        "Resign Game",
-        "Are you sure you want to resign the current game?",
-        "Resign",
-        () => {
-          stopAutoPlay();
-          const resignedSide = landingChosenSide === "black" ? "b" : "w";
-          const winnerSide = resignedSide === "w" ? "b" : "w";
-          const resCode = winnerSide === "w" ? "1-0" : "0-1";
-          const reasonText = resignedSide === "w" ? "White resigned — Black wins" : "Black resigned — White wins";
-          gameResultInfo = { result: resCode, winner: winnerSide, reason: reasonText };
-          rematchWaiting = false;
-          rematchStatusMessage = "";
-          selectedSq = null;
-          setGameBanner(`${reasonText} (${resCode})`);
-          openGameOverModalNow();
+        async () => {
+          if (appScreenMode !== "game") return;
+          await startFreshGameSession();
         },
         "Cancel"
       );
     };
 
-    document.getElementById("theoryCategorySelect").onchange = (e) => {
-      activeTheoryCategory = e.target.value;
-      const lessons = (theoryCurriculum[activeTheoryCategory] && theoryCurriculum[activeTheoryCategory].lessons) || [];
-      activeTheoryLessonId = lessons.length ? lessons[0].id : "";
-      populateTheorySelectors();
-      selectedHighlightIdsForClear = [];
-      renderTheoryContent();
+    document.getElementById("closeGameOverXBtn").onclick = () => {
+      closeGameOverModalToBoard();
     };
 
-    document.getElementById("theoryLessonSelect").onchange = (e) => {
-      activeTheoryLessonId = e.target.value;
-      selectedHighlightIdsForClear = [];
-      renderTheoryContent();
+    document.getElementById("rematchBtn").onclick = async () => {
+      if (!gameResultInfo) return;
+      if (landingChosenOpponent === "human") {
+        rematchWaiting = true;
+        rematchStatusMessage = "Rematch requested. Waiting for opponent...";
+        openGameOverModalNow();
+        clearRematchTimer();
+        rematchDecisionTimer = setTimeout(async () => {
+          rematchDecisionTimer = null;
+          if (!rematchWaiting) return;
+          rematchWaiting = false;
+          rematchStatusMessage = "";
+          await startFreshGameSession();
+        }, 900);
+      } else {
+        await startFreshGameSession();
+      }
     };
 
-    document.getElementById("theoryLoadMovesBtn").onclick = () => {
-      loadTheoryLessonMoves();
+    document.getElementById("newGameBtn").onclick = async () => {
+      await startFreshGameSession();
     };
 
-    document.getElementById("theoryHighlightBtn").onclick = () => {
-      document.getElementById("theoryColorDropdown").classList.remove("open");
-      applyHighlightToSelection();
+    document.getElementById("gameOverMainMenuBtn").onclick = () => {
+      closeGameOverModalToBoard();
+      openMenuFromCurrentView();
     };
 
-    document.getElementById("theoryColorDotBtn").onclick = (e) => {
-      e.stopPropagation();
-      document.getElementById("theoryColorDropdown").classList.toggle("open");
+    document.getElementById("confirmPrimaryBtn").onclick = async () => {
+      const fn = confirmActionCallback;
+      closeConfirmModal();
+      if (typeof fn === "function") {
+        await fn();
+      }
     };
 
-    document.querySelectorAll(".color-swatch-choice").forEach(swatchBtn => {
-      swatchBtn.onclick = async (e) => {
-        e.stopPropagation();
-        const chosenColor = swatchBtn.getAttribute("data-color") || "#facc15";
-        currentHighlighterColor = chosenColor;
-        syncHighlighterDotUI();
-        document.getElementById("theoryColorDropdown").classList.remove("open");
+    document.getElementById("confirmSecondaryBtn").onclick = async () => {
+      const fn = confirmSecondaryCallback;
+      closeConfirmModal();
+      if (typeof fn === "function") {
+        await fn();
+      }
+    };
 
-        const lesson = getCurrentTheoryLesson();
-        if (lesson && selectedHighlightIdsForClear.length > 0) {
-          const existing = userTheorySavedLessons[lesson.id] || { highlights: [], note: "" };
-          const updated = normalizeHighlights(existing.highlights, lesson).map(h =>
-            selectedHighlightIdsForClear.includes(h.id) ? Object.assign({}, h, { color: chosenColor }) : h
-          );
-          userTheorySavedLessons[lesson.id] = { highlights: updated, note: existing.note || "" };
-          renderTheoryContent();
-          await persistTheoryData("Highlight color updated");
-        }
+    document.querySelectorAll("#promotionModal .promo-btn").forEach(btn => {
+      btn.onclick = async () => {
+        if (!pendingPromotionMove) return;
+        const promoPiece = btn.getAttribute("data-promo") || "q";
+        const { fromSq, toSq } = pendingPromotionMove;
+        closePromotionModal();
+        await finalizeMove(`${fromSq}${toSq}${promoPiece}`);
       };
     });
 
-    document.addEventListener("click", (e) => {
-      const dd = document.getElementById("theoryColorDropdown");
-      const dot = document.getElementById("theoryColorDotBtn");
-      if (dd && dd.classList.contains("open")) {
-        if (!dd.contains(e.target) && e.target !== dot) {
-          dd.classList.remove("open");
-        }
+    document.getElementById("cancelPromoBtn").onclick = () => {
+      closePromotionModal();
+    };
+
+    document.getElementById("noteMoveChip").onclick = async () => {
+      if ((state.move_index || 0) > 0 && state.node_id) {
+        await postAction("/jump_node", { node_id: state.node_id }, { bringTreeIntoView: true });
       }
-    });
-
-    document.getElementById("theoryClearHlBtn").onclick = () => {
-      clearTheoryHighlights();
-    };
-
-    document.getElementById("theoryFontSizeSelect").onchange = () => {
-      renderTheoryContent();
-    };
-
-    document.getElementById("theoryTakeNoteBtn").onclick = () => {
-      if (isModalBlockingInteraction()) return;
-      const drawer = document.getElementById("theoryNoteDrawer");
-      const opening = drawer.style.display === "none";
-      drawer.style.display = opening ? "block" : "none";
-      if (opening) {
-        document.getElementById("theoryNoteInput").focus();
-      }
-    };
-
-    document.getElementById("theoryCloseNoteBtn").onclick = () => {
-      document.getElementById("theoryNoteDrawer").style.display = "none";
-    };
-
-    document.getElementById("theorySaveNoteBtn").onclick = () => {
-      persistTheoryData("Note saved");
-    };
-
-    document.getElementById("theoryAuthorToggleBtn").onclick = () => {
-      openAuthorPinModal();
-    };
-
-    document.getElementById("authorPinSubmitBtn").onclick = () => {
-      submitAuthorPin();
-    };
-
-    document.getElementById("authorPinCancelBtn").onclick = () => {
-      closeAuthorPinModal();
-    };
-
-    document.getElementById("authorPinInput").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        submitAuthorPin();
-      }
-    });
-
-    document.querySelectorAll(".author-meta-pill[data-meta-field]").forEach(pillEl => {
-      pillEl.onclick = (e) => {
-        e.stopPropagation();
-        const field = pillEl.getAttribute("data-meta-field");
-        if (expandedAuthorMetaField === field) {
-          setExpandedAuthorMetaField(null);
-        } else {
-          setExpandedAuthorMetaField(field);
-        }
-      };
-    });
-
-    document.querySelectorAll("[data-close-meta='true']").forEach(btn => {
-      btn.onclick = (e) => {
-        e.stopPropagation();
-        setExpandedAuthorMetaField(null);
-      };
-    });
-
-    ["authorTopicTitleInput", "authorLessonTitleInput", "authorStoredMovesInput"].forEach(id => {
-      const el = document.getElementById(id);
-      if (el) {
-        el.addEventListener("input", () => updateAuthorMetaPillsDisplay());
-        el.addEventListener("keydown", (e) => {
-          if (e.key === "Enter") {
-            e.preventDefault();
-            setExpandedAuthorMetaField(null);
-          }
-        });
-      }
-    });
-
-    document.getElementById("authorExpandBtn").onclick = () => {
-      authorFullscreen = !authorFullscreen;
-      syncAuthorExpandUI();
-    };
-
-    document.getElementById("authorNewLessonBtn").onclick = () => {
-      authorDraftNewLesson = true;
-      syncAuthorEditorForm(true);
-    };
-
-    document.getElementById("authorNewTopicBtn").onclick = () => {
-      const newKey = `topic_${Date.now().toString().slice(-5)}`;
-      activeTheoryCategory = newKey;
-      theoryCurriculum[newKey] = {
-        title: "New Topic",
-        lessons: [
-          {
-            id: `lesson_${Date.now().toString().slice(-5)}`,
-            title: "New Lesson",
-            stored_moves: "",
-            paragraphs: ["Write your lesson text here."]
-          }
-        ]
-      };
-      activeTheoryLessonId = theoryCurriculum[newKey].lessons[0].id;
-      authorDraftNewLesson = false;
-      populateTheorySelectors();
-      renderTheoryContent();
-      syncAuthorEditorForm(false);
-      setExpandedAuthorMetaField("topic");
-    };
-
-    document.getElementById("authorSaveCurriculumBtn").onclick = () => {
-      saveAuthorCurriculum();
-    };
-
-    document.getElementById("authorDeleteLessonBtn").onclick = () => {
-      deleteCurrentAuthorLesson();
-    };
-
-    document.getElementById("authorExitBtn").onclick = () => {
-      authorModeActive = false;
-      authorDraftNewLesson = false;
-      authorFullscreen = false;
-      syncAuthorEditorForm();
-    };
-
-    document.getElementById("theoryResetBoardBtn").onclick = async () => {
-      if (isModalBlockingInteraction()) return;
-      markedSquares = [];
-      await postAction("/reset");
-    };
-
-    document.getElementById("theoryFlipBtn").onclick = () => {
-      if (isModalBlockingInteraction()) return;
-      flipped = !flipped;
-      renderBoard();
-    };
-
-    document.getElementById("theorySfMoveBtn").onclick = async () => {
-      if (isModalBlockingInteraction()) return;
-      await postAction("/stockfish_move");
-    };
-
-    document.getElementById("flipBtn").onclick = () => {
-      if (isModalBlockingInteraction()) return;
-      flipped = !flipped;
-      renderBoard();
-    };
-
-    document.getElementById("resetBtn").onclick = async () => {
-      if (isModalBlockingInteraction()) return;
-      selectedSq = null;
-      markedSquares = [];
-      invalidSquareFlash = null;
-      previewBoardOverride = null;
-      cancelPendingRematch();
-      gameResultInfo = null;
-      gameOverModalOpen = false;
-      document.getElementById("gameOverModal").classList.remove("open");
-      setGameBanner("");
-
-      if (appScreenMode === "game") {
-        await startNewGameFromModal();
-        return;
-      }
-
-      if (appScreenMode === "theory") {
-        await loadTheoryLessonMoves();
-        return;
-      }
-
-      await postAction("/reset");
     };
 
     document.getElementById("deleteMoveBtn").onclick = async () => {
-      if (isModalBlockingInteraction()) return;
       if (!state.node_id || (state.move_index || 0) <= 0) return;
-      selectedSq = null;
-      editingNote = false;
-      await postAction("/delete_move", { node_id: state.node_id });
+      const chipLabel = getActiveMoveChipText();
+      openConfirmModal(
+        "Delete Move",
+        `Delete move ${chipLabel} and any moves or branches that follow it?`,
+        "Delete",
+        () => postAction("/delete_move", { node_id: state.node_id }, { bringTreeIntoView: true }),
+        "Cancel"
+      );
     };
 
     document.getElementById("editPositionBtn").onclick = () => {
-      if (isModalBlockingInteraction()) return;
       openPositionEditor();
     };
 
     document.getElementById("closePosEditorXBtn").onclick = () => closePositionEditor();
     document.getElementById("posCancelBtn").onclick = () => closePositionEditor();
 
-    document.getElementById("posTurnSelect").onchange = () => {
-      renderPosEditGrid();
-    };
+    document.querySelectorAll(".pos-piece-btn").forEach(btn => {
+      btn.onclick = () => {
+        posSelectedTool = btn.getAttribute("data-tool") || "ERASE";
+        document.querySelectorAll(".pos-piece-btn").forEach(b => {
+          b.classList.toggle("selected-tool", b === btn);
+        });
+      };
+    });
 
     document.getElementById("posStartSetupBtn").onclick = () => {
       posDraftBoard = Object.assign({}, START_BOARD_MAP);
@@ -5985,67 +6778,315 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       renderPosEditGrid();
     };
 
-    document.querySelectorAll(".pos-piece-btn").forEach(btn => {
-      btn.onclick = () => {
-        posSelectedTool = btn.getAttribute("data-tool") || "K";
-        document.querySelectorAll(".pos-piece-btn").forEach(b => {
-          b.classList.toggle("selected-tool", b === btn);
-        });
-      };
-    });
-
     document.getElementById("posApplyBtn").onclick = async () => {
       const turnVal = document.getElementById("posTurnSelect").value || "w";
-      const payload = await postAction("/set_position", {
-        board: posDraftBoard,
-        turn: turnVal,
-      });
-      if (payload && payload.status === "position_set") {
-        selectedSq = null;
-        markedSquares = [];
-        closePositionEditor();
-        showToastMessage("Custom position applied");
-      } else if (payload && payload.message) {
-        showToastMessage(payload.message);
-      }
+      const boardCopy = Object.assign({}, posDraftBoard);
+      closePositionEditor();
+      await postAction("/set_position", { board: boardCopy, turn: turnVal }, { bringTreeIntoView: true });
     };
 
     document.getElementById("freeEditToggleBtn").onclick = async () => {
-      if (isModalBlockingInteraction()) return;
-      const nextMode = !isFreeEditEnabled();
-      await postAction("/set_free_edit_mode", { enabled: nextMode });
-      showToastMessage(nextMode ? "Mode: Free Edit / Explore" : "Mode: Strict Line");
+      const nextEnabled = !isFreeEditEnabled();
+      await postAction("/set_free_edit_mode", { enabled: nextEnabled });
     };
 
     document.getElementById("saveGameChangesBtn").onclick = async () => {
-      if (isModalBlockingInteraction()) return;
-      const payload = await postAction("/save_game_changes");
-      if (payload && payload.message) {
-        showToastMessage(payload.message);
+      await postAction("/save_game_changes", {}, { bringTreeIntoView: true });
+    };
+
+    document.getElementById("theoryCategorySelect").onchange = (e) => {
+      activeTheoryCategory = e.target.value;
+      const cat = theoryCurriculum[activeTheoryCategory];
+      const lessons = (cat && cat.lessons) || [];
+      activeTheoryLessonId = lessons.length ? lessons[0].id : "";
+      selectedHighlightIdsForClear = [];
+      renderTheoryLessonView();
+      if (authorModeActive) populateAuthorEditorForm(false);
+    };
+
+    document.getElementById("theoryLessonSelect").onchange = async (e) => {
+      activeTheoryLessonId = e.target.value;
+      selectedHighlightIdsForClear = [];
+      markedSquares = [];
+      renderBoard();
+      renderTheoryLessonView();
+      if (authorModeActive) populateAuthorEditorForm(false);
+      const lesson = getCurrentLessonObject();
+      if (lesson && lesson.stored_moves) {
+        await loadTheoryLessonMovesOntoBoard(lesson);
       }
     };
 
-    document.getElementById("noteMoveChip").onclick = () => {
-      if ((state.move_index || 0) <= 0 || !state.node_id) return;
-      editingNote = false;
-      postAction("/jump_node", { node_id: state.node_id });
+    document.getElementById("theoryFontSizeSelect").onchange = (e) => {
+      const box = document.getElementById("theoryTextContainer");
+      if (box) box.style.fontSize = e.target.value || "1.06rem";
     };
 
-    document.getElementById("startBtn").onclick = () => postAction("/jump_start");
-    document.getElementById("backBtn").onclick = () => postAction("/step_back");
+    document.getElementById("theoryLoadMovesBtn").onclick = async () => {
+      const lesson = getCurrentLessonObject();
+      await loadTheoryLessonMovesOntoBoard(lesson);
+    };
+
+    document.getElementById("theoryHighlightBtn").onclick = async () => {
+      await applyHighlightFromCurrentSelection();
+    };
+
+    document.getElementById("theoryColorDotBtn").onclick = (e) => {
+      e.stopPropagation();
+      const dd = document.getElementById("theoryColorDropdown");
+      if (dd) dd.classList.toggle("open");
+    };
+
+    document.querySelectorAll(".color-swatch-choice").forEach(swatch => {
+      swatch.onclick = (e) => {
+        e.stopPropagation();
+        currentHighlighterColor = swatch.getAttribute("data-color") || "#facc15";
+        syncHighlighterSwatchUI();
+        const dd = document.getElementById("theoryColorDropdown");
+        if (dd) dd.classList.remove("open");
+      };
+    });
+
+    document.addEventListener("click", (e) => {
+      const dd = document.getElementById("theoryColorDropdown");
+      if (dd && dd.classList.contains("open") && !e.target.closest(".highlighter-group")) {
+        dd.classList.remove("open");
+      }
+    });
+
+    document.getElementById("theoryClearHlBtn").onclick = async () => {
+      await clearTheoryHighlights();
+    };
+
+    document.getElementById("theoryTextContainer").addEventListener("click", async (e) => {
+      const sqLink = e.target.closest(".theory-sq-link");
+      if (sqLink) {
+        e.stopPropagation();
+        toggleTheorySquareHighlight(sqLink.getAttribute("data-sq"));
+        return;
+      }
+
+      const moveLink = e.target.closest(".theory-move-link");
+      if (moveLink) {
+        e.stopPropagation();
+        const destSq = moveLink.getAttribute("data-dest-sq");
+        if (destSq) {
+          toggleTheorySquareHighlight(destSq);
+          return;
+        }
+        const sanMove = moveLink.getAttribute("data-san-move");
+        if (sanMove) {
+          const lesson = getCurrentLessonObject();
+          const movesList = lesson ? parseStoredSanMovesList(lesson.stored_moves) : [];
+          const matchIdx = movesList.findIndex(m => m.replace(/[+#!?]+$/, "") === sanMove.replace(/[+#!?]+$/, ""));
+          if (matchIdx >= 0) {
+            await jumpTheoryBoardToMoveNumber(matchIdx + 1);
+          } else {
+            await postAction("/move", { move: sanMove });
+          }
+          return;
+        }
+      }
+
+      const markEl = e.target.closest("mark.theory-hl");
+      if (markEl) {
+        const idsAttr = markEl.getAttribute("data-hl-ids") || "";
+        const ids = idsAttr.split(",").map(s => s.trim()).filter(Boolean);
+        if (!ids.length) return;
+
+        const alreadySelected = ids.every(id => selectedHighlightIdsForClear.includes(id));
+        if (alreadySelected) {
+          selectedHighlightIdsForClear = selectedHighlightIdsForClear.filter(id => !ids.includes(id));
+        } else {
+          selectedHighlightIdsForClear = ids.slice();
+        }
+        renderTheoryLessonView();
+      }
+    });
+
+    document.getElementById("theoryTakeNoteBtn").onclick = () => {
+      const drawer = document.getElementById("theoryNoteDrawer");
+      const isOpen = drawer.style.display !== "none";
+      drawer.style.display = isOpen ? "none" : "block";
+      if (!isOpen) {
+        document.getElementById("theoryNoteInput").focus();
+      }
+    };
+
+    document.getElementById("theoryCloseNoteBtn").onclick = () => {
+      document.getElementById("theoryNoteDrawer").style.display = "none";
+    };
+
+    document.getElementById("theorySaveNoteBtn").onclick = async () => {
+      await persistCurrentUserTheoryData("Note saved");
+    };
+
+    document.getElementById("theoryResetBoardBtn").onclick = async () => {
+      markedSquares = [];
+      const lesson = getCurrentLessonObject();
+      if (lesson && lesson.stored_moves) {
+        await loadTheoryLessonMovesOntoBoard(lesson);
+      } else {
+        await postAction("/reset");
+      }
+    };
+
+    document.getElementById("theoryFlipBtn").onclick = () => {
+      flipped = !flipped;
+      renderBoard();
+      renderEval();
+    };
+
+    document.getElementById("theorySfMoveBtn").onclick = async () => {
+      await postAction("/stockfish_move");
+    };
+
+    document.getElementById("theoryAuthorToggleBtn").onclick = () => {
+      if (authorModeActive) {
+        closeAuthorEditorDrawer();
+      } else if (authorVerifiedPin) {
+        openAuthorEditorDrawer(false);
+      } else {
+        openAuthorPinModal();
+      }
+    };
+
+    document.getElementById("authorPinCancelBtn").onclick = () => closeAuthorPinModal();
+
+    document.getElementById("authorPinSubmitBtn").onclick = async () => {
+      const pinVal = document.getElementById("authorPinInput").value.trim();
+      if (!pinVal) {
+        showToastMessage("Enter Author PIN");
+        return;
+      }
+      try {
+        const res = await fetch("/verify_author_pin", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pin: pinVal })
+        });
+        const data = await res.json();
+        if (res.ok && data && data.authorized) {
+          authorVerifiedPin = pinVal;
+          closeAuthorPinModal();
+          openAuthorEditorDrawer(false);
+          showToastMessage("Author Mode unlocked");
+        } else {
+          showToastMessage("Invalid Author PIN");
+        }
+      } catch (e) {
+        showToastMessage("Error verifying PIN");
+      }
+    };
+
+    document.getElementById("authorPinInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        document.getElementById("authorPinSubmitBtn").click();
+      }
+    });
+
+    document.querySelectorAll(".author-meta-pill").forEach(pill => {
+      pill.onclick = () => {
+        const field = pill.getAttribute("data-meta-field");
+        toggleAuthorMetaEditor(field);
+      };
+    });
+
+    document.querySelectorAll("[data-close-meta='true']").forEach(btn => {
+      btn.onclick = () => {
+        expandedAuthorMetaField = null;
+        syncAuthorMetaPillsAndInputs();
+      };
+    });
+
+    document.getElementById("authorTopicTitleInput").addEventListener("input", syncAuthorMetaPillsAndInputs);
+    document.getElementById("authorLessonTitleInput").addEventListener("input", syncAuthorMetaPillsAndInputs);
+    document.getElementById("authorStoredMovesInput").addEventListener("input", syncAuthorMetaPillsAndInputs);
+
+    document.getElementById("authorNewLessonBtn").onclick = () => {
+      populateAuthorEditorForm(true);
+      expandedAuthorMetaField = "lesson";
+      syncAuthorMetaPillsAndInputs();
+      document.getElementById("authorLessonTitleInput").focus();
+      showToastMessage("New lesson draft ready — fill in Title, Moves, and Paragraphs");
+    };
+
+    document.getElementById("authorNewTopicBtn").onclick = () => {
+      const topicName = prompt("Enter new topic name (e.g. Endgames):");
+      if (!topicName || !topicName.trim()) return;
+      const cleanName = topicName.trim();
+      const slug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "topic";
+      if (!theoryCurriculum[slug]) {
+        theoryCurriculum[slug] = {
+          title: cleanName,
+          lessons: [
+            {
+              id: `${slug}_intro`,
+              title: `${cleanName} — Overview`,
+              stored_moves: "",
+              paragraphs: ["Add your lesson notes here."]
+            }
+          ]
+        };
+      }
+      activeTheoryCategory = slug;
+      activeTheoryLessonId = theoryCurriculum[slug].lessons[0].id;
+      renderTheoryLessonView();
+      populateAuthorEditorForm(false);
+    };
+
+    document.getElementById("authorExpandBtn").onclick = () => toggleAuthorFullscreen();
+    document.getElementById("authorExitBtn").onclick = () => closeAuthorEditorDrawer();
+    document.getElementById("authorSaveCurriculumBtn").onclick = async () => await saveSharedCurriculumFromAuthor();
+    document.getElementById("authorDeleteLessonBtn").onclick = async () => await deleteCurrentLessonFromAuthor();
+
+    document.getElementById("startBtn").onclick = () => postAction("/jump_start", {}, { scrollMoveTree: true });
+    document.getElementById("backBtn").onclick = () => postAction("/step_back", {}, { scrollMoveTree: true });
     document.getElementById("playPauseBtn").onclick = () => toggleAutoPlay();
-    document.getElementById("forwardBtn").onclick = () => postAction("/step_forward");
-    document.getElementById("endBtn").onclick = () => postAction("/jump_end");
+    document.getElementById("forwardBtn").onclick = () => postAction("/step_forward", {}, { scrollMoveTree: true });
+    document.getElementById("endBtn").onclick = () => postAction("/jump_end", {}, { scrollMoveTree: true });
+    document.getElementById("resetBtn").onclick = () => postAction("/reset");
+    document.getElementById("flipBtn").onclick = () => { flipped = !flipped; renderBoard(); renderEval(); };
 
-    document.getElementById("noteActionBtn").onclick = () => handleNoteActionClick();
-    document.getElementById("cancelNoteBtn").onclick = () => cancelNoteEdit();
-    document.getElementById("clearNoteBtn").onclick = () => clearCurrentNote();
+    document.getElementById("noteActionBtn").onclick = async () => {
+      if ((state.move_index || 0) <= 0 || !state.node_id) return;
+      const input = document.getElementById("noteInput");
+      if (!editingNote) {
+        editingNote = true;
+        input.value = state.current_note || "";
+        renderNote();
+      } else {
+        const val = input.value;
+        editingNote = false;
+        await postAction("/save_note", { note: val });
+      }
+    };
 
-    document.getElementById("addToCollectionBtn").onclick = () => openCollectionModal();
+    document.getElementById("cancelNoteBtn").onclick = () => {
+      editingNote = false;
+      renderNote();
+    };
+
+    document.getElementById("clearNoteBtn").onclick = async () => {
+      editingNote = false;
+      await postAction("/save_note", { note: "" });
+    };
+
+    document.getElementById("addToCollectionBtn").onclick = () => {
+      openCollectionModal("single");
+    };
+
+    document.getElementById("saveEntireCollectionBtn").onclick = () => {
+      openCollectionModal("bulk");
+    };
+
     document.getElementById("closeColModalXBtn").onclick = () => closeCollectionModal();
     document.getElementById("colCancelBtn").onclick = () => closeCollectionModal();
+
     document.getElementById("colPickWhiteBtn").onclick = () => showCollectionStepForSide("white");
     document.getElementById("colPickBlackBtn").onclick = () => showCollectionStepForSide("black");
+
     document.getElementById("colBackToSideBtn").onclick = () => {
       colModalSide = null;
       document.getElementById("colStepCollection").style.display = "none";
@@ -6053,123 +7094,206 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     };
 
     document.getElementById("colExistingSelect").onchange = (e) => {
-      const picked = (e.target.value || "").trim();
-      if (picked) {
-        document.getElementById("colNewNameInput").value = picked;
+      if (e.target.value) {
+        document.getElementById("colNewNameInput").value = e.target.value;
       }
     };
 
     document.getElementById("colConfirmSaveBtn").onclick = async () => {
       if (!colModalSide) return;
-      const typedNewName = document.getElementById("colNewNameInput").value.trim();
-      const selectedExisting = (document.getElementById("colExistingSelect").value || "").trim();
-      const collectionName = typedNewName || selectedExisting;
-      const gameTitle = document.getElementById("colGameTitleInput").value.trim();
+      const chosenSide = colModalSide;
+      const isBulk = colModalMode === "bulk";
+      const existingVal = document.getElementById("colExistingSelect").value.trim();
+      const newNameVal = document.getElementById("colNewNameInput").value.trim();
+      const gameTitleVal = document.getElementById("colGameTitleInput").value.trim();
+      const finalColName = newNameVal || existingVal;
 
-      if (!collectionName) {
-        showToastMessage("Choose a collection or enter a new collection name");
+      if (!finalColName) {
+        showToastMessage("Choose or enter a collection name");
         return;
       }
 
-      document.getElementById("repNameInput").value = collectionName;
-      const sideToSave = colModalSide;
+      document.getElementById("repNameInput").value = finalColName;
       closeCollectionModal();
 
-      const payload = await postAction("/add_to_collection", {
-        side: sideToSave,
-        name: collectionName,
-        game_title: gameTitle,
-      });
-      if (payload && payload.message) {
-        showToastMessage(payload.message);
+      if (isBulk) {
+        await postAction("/save_entire_collection", { side: chosenSide, name: finalColName }, { bringTreeIntoView: true });
+      } else {
+        await postAction(
+          "/add_to_collection",
+          { side: chosenSide, name: finalColName, game_title: gameTitleVal },
+          { bringTreeIntoView: true }
+        );
       }
     };
 
-    document.getElementById("toggleWhiteRep").onclick = () => toggleSection("white");
-    document.getElementById("toggleBlackRep").onclick = () => toggleSection("black");
+    document.getElementById("toggleWhiteRep").onclick = () => { whiteOpen = !whiteOpen; renderRepertoires(); };
+    document.getElementById("toggleBlackRep").onclick = () => { blackOpen = !blackOpen; renderRepertoires(); };
 
-    document.getElementById("pgnGameSelect").onchange = (e) => {
-      const idx = parseInt(e.target.value, 10);
-      if (!Number.isNaN(idx)) {
-        postAction("/select_pgn_game", { game_index: idx });
-      }
-    };
-
-    document.getElementById("prevPgnGameBtn").onclick = () => {
-      const games = state.pgn_games || [];
-      if (!games.length) return;
-      const curIdx = typeof state.current_game_index === "number" && state.current_game_index >= 0
-        ? state.current_game_index
-        : 0;
+    document.getElementById("prevPgnGameBtn").onclick = async () => {
+      const curIdx = typeof state.current_game_index === "number" ? state.current_game_index : 0;
       if (curIdx > 0) {
-        postAction("/select_pgn_game", { game_index: curIdx - 1 });
+        await postAction("/select_pgn_game", { game_index: curIdx - 1 }, { bringTreeIntoView: true });
       }
     };
 
-    document.getElementById("nextPgnGameBtn").onclick = () => {
-      const games = state.pgn_games || [];
-      if (!games.length) return;
-      const curIdx = typeof state.current_game_index === "number" && state.current_game_index >= 0
-        ? state.current_game_index
-        : 0;
+    document.getElementById("nextPgnGameBtn").onclick = async () => {
+      const games = Array.isArray(state.pgn_games) ? state.pgn_games : [];
+      const curIdx = typeof state.current_game_index === "number" ? state.current_game_index : 0;
       if (curIdx < games.length - 1) {
-        postAction("/select_pgn_game", { game_index: curIdx + 1 });
+        await postAction("/select_pgn_game", { game_index: curIdx + 1 }, { bringTreeIntoView: true });
       }
     };
 
-    document.getElementById("importPgnBtn").onclick = () => {
-      document.getElementById("pgnFileInput").click();
+    document.getElementById("pgnGameSelect").onchange = async (e) => {
+      const targetIdx = parseInt(e.target.value, 10);
+      if (!Number.isNaN(targetIdx)) {
+        await postAction("/select_pgn_game", { game_index: targetIdx }, { bringTreeIntoView: true });
+      }
     };
 
-    document.getElementById("pgnFileInput").onchange = async (e) => {
-      const file = e.target.files && e.target.files[0];
-      e.target.value = "";
-      if (!file) return;
-      const content = await file.text();
-      if (!content.trim()) {
-        document.getElementById("pgnStatus").textContent = "File is empty";
-        return;
-      }
-      autoRepertoireResponse = true;
-      syncAnalysisRookResponseUI();
-      const payload = await postAction("/import_pgn", { pgn: content });
-      document.getElementById("pgnStatus").textContent = (payload && payload.message) ? payload.message : "Imported";
-    };
-
-    document.getElementById("exportPgnBtn").onclick = async () => {
-      const payload = await postAction("/export_pgn");
-      const pgnText = (payload && payload.pgn) ? payload.pgn : "";
-      lastExportedPgn = pgnText;
-      if (!pgnText.trim()) {
-        document.getElementById("pgnStatus").textContent = "Nothing to export";
-        return;
-      }
-      const blob = new Blob([pgnText], { type: "application/x-chess-pgn;charset=utf-8" });
+    function triggerDownloadPgn(pgnText, suggestedFilename) {
+      const finalPgn = pgnText || lastExportedPgn || "";
+      if (!finalPgn) return;
+      const blob = new Blob([finalPgn], { type: "application/x-chess-pgn;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `chess-studio-${roomName()}.pgn`;
+      a.download = suggestedFilename;
       document.body.appendChild(a);
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      document.getElementById("pgnStatus").textContent = "Downloaded .pgn";
+      document.getElementById("pgnStatus").textContent = `Downloaded ${suggestedFilename}`;
+    }
+
+    function openExportScopeModal() {
+      const stagedCount = Number(state.staged_collection_count || 0);
+      const gamesCount = Array.isArray(state.pgn_games) ? state.pgn_games.length : 0;
+      const totalCount = Math.max(stagedCount, gamesCount);
+      const badge = document.getElementById("exportCollectionCountBadge");
+      if (badge) {
+        badge.textContent = totalCount > 1 ? `${totalCount} games` : "All games";
+      }
+      document.getElementById("exportScopeModal").classList.add("open");
+      syncMenuClasses();
+    }
+
+    function closeExportScopeModal() {
+      document.getElementById("exportScopeModal").classList.remove("open");
+      syncMenuClasses();
+    }
+
+    document.getElementById("exportPgnBtn").onclick = async () => {
+      const stagedCount = Number(state.staged_collection_count || 0);
+      const gamesCount = Array.isArray(state.pgn_games) ? state.pgn_games.length : 0;
+      if (stagedCount > 1 || gamesCount > 1) {
+        openExportScopeModal();
+        return;
+      }
+      const data = await postAction("/export_pgn", { scope: "single" });
+      if (data && data.pgn) {
+        lastExportedPgn = data.pgn;
+        triggerDownloadPgn(data.pgn, `${roomName()}_line.pgn`);
+      }
     };
 
-    appScreenMode = "landing";
-    menuOverlayOpen = false;
-    hasEnteredActivity = false;
-    document.getElementById("landUsernameInput").value = currentUsername;
-    updateLandingGreeting(currentUsername);
+    document.getElementById("exportSingleLineBtn").onclick = async () => {
+      closeExportScopeModal();
+      const data = await postAction("/export_pgn", { scope: "single" });
+      if (data && data.pgn) {
+        lastExportedPgn = data.pgn;
+        triggerDownloadPgn(data.pgn, `${roomName()}_game.pgn`);
+      }
+    };
+
+    document.getElementById("exportEntireCollectionBtn").onclick = async () => {
+      closeExportScopeModal();
+      const data = await postAction("/export_pgn", { scope: "collection" });
+      if (data && data.pgn) {
+        lastExportedPgn = data.pgn;
+        const repName = (state.active_repertoire && state.active_repertoire.name) || roomName();
+        const safeName = repName.replace(/[^a-z0-9_-]+/gi, "_") || "collection";
+        triggerDownloadPgn(data.pgn, `${safeName}_collection.pgn`);
+      }
+    };
+
+    document.getElementById("closeExportScopeXBtn").onclick = () => closeExportScopeModal();
+    document.getElementById("exportScopeCancelBtn").onclick = () => closeExportScopeModal();
+
+    const pgnFileInput = document.getElementById("pgnFileInput");
+    document.getElementById("importPgnBtn").onclick = () => {
+      pgnFileInput.value = "";
+      pgnFileInput.click();
+    };
+
+    pgnFileInput.onchange = async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      const text = await file.text();
+      if (!text.trim()) return;
+      await postAction("/import_pgn", { pgn: text }, { bringTreeIntoView: true });
+    };
+
+    document.addEventListener("keydown", async (e) => {
+      if (!isAuthenticated) return;
+      if (e.key === "Escape") {
+        if (document.getElementById("collectionModal").classList.contains("open")) {
+          closeCollectionModal();
+          return;
+        }
+        if (document.getElementById("exportScopeModal").classList.contains("open")) {
+          closeExportScopeModal();
+          return;
+        }
+        if (document.getElementById("positionEditorModal").classList.contains("open")) {
+          closePositionEditor();
+          return;
+        }
+        if (document.getElementById("authorPinModal").classList.contains("open")) {
+          closeAuthorPinModal();
+          return;
+        }
+        if (document.getElementById("confirmModal").classList.contains("open")) {
+          closeConfirmModal();
+          return;
+        }
+        if (gameOverModalOpen) {
+          closeGameOverModalToBoard();
+          return;
+        }
+        if (menuOverlayOpen) {
+          closeMenuOverlay();
+          return;
+        }
+      }
+      if (isModalBlockingInteraction()) return;
+      const tag = (e.target && e.target.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select") return;
+      if (e.key === "ArrowLeft") await postAction("/step_back", {}, { scrollMoveTree: true });
+      else if (e.key === "ArrowRight") await postAction("/step_forward", {}, { scrollMoveTree: true });
+      else if (e.key === " ") { e.preventDefault(); toggleAutoPlay(); }
+    });
+
+    if (typeof state.pgn === "string") {
+      lastExportedPgn = state.pgn;
+    }
     showLandingStep("main");
-    syncHighlighterDotUI();
+    updateLandingGreeting(currentUsername);
+    syncTheoryAccountBadge();
+    syncAuthGateUI();
     syncMenuClasses();
     render();
+    if (!isAuthenticated) {
+      setTimeout(() => {
+        const uInp = document.getElementById("authUsernameInput");
+        if (uInp) uInp.focus();
+      }, 30);
+    }
   </script>
 </body>
 </html>
 """
 
-
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=True, use_reloader=False)
+    app.run(host="0.0.0.0", port=5000, debug=True)

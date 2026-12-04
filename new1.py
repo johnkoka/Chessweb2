@@ -1068,6 +1068,114 @@ class ChessBoardSession:
             saved_title = new_game["title"]
             return True, f"Saved '{saved_title}' to {clean_side.title()} collection '{clean_name}' ({count} game{'s' if count != 1 else ''})."
 
+    def save_entire_pgn_collection(self, side, name):
+        """Saves all games currently loaded in self.pgn_games at once into a side collection."""
+        clean_side = (side or "").strip().lower()
+        clean_name = " ".join((name or "").strip().split())
+        if clean_side not in ("white", "black"):
+            return False, "Choose White or Black first."
+        if not clean_name:
+            return False, "Select an existing collection or enter a new collection name."
+
+        with self.lock:
+            if not self.pgn_games:
+                return False, "Import a PGN collection first."
+
+            store = self._load_repertoire_store_unlocked()
+            existing_entry = store[clean_side].get(clean_name)
+            existing_games = self._normalize_collection_games_unlocked(clean_side, clean_name, existing_entry)
+
+            added_games = []
+            for offset, g in enumerate(self.pgn_games):
+                slot_num = len(existing_games) + offset + 1
+                pgn_txt = str(g.get("pgn_text") or "").strip()
+                fen_str = str(g.get("fen") or "").strip()
+                raw_title = " ".join(str(g.get("title") or g.get("label") or "").strip().split())
+                game_title = raw_title or f"{clean_name} — Game {slot_num}"
+
+                uci_moves = list(g.get("moves") or []) if isinstance(g.get("moves"), list) else []
+                notes_by_idx = dict(g.get("notes") or {}) if isinstance(g.get("notes"), dict) else {}
+
+                if pgn_txt and not uci_moves:
+                    try:
+                        parsed = chess.pgn.read_game(io.StringIO(pgn_txt))
+                    except Exception:
+                        parsed = None
+                    if parsed is not None:
+                        board = _board_from_pgn_game(parsed)
+                        if not fen_str and board.fen() != chess.STARTING_FEN:
+                            fen_str = board.fen()
+                        node = parsed
+                        idx = 0
+                        while node.variations:
+                            next_node = node.variations[0]
+                            mv = next_node.move
+                            if mv not in board.legal_moves:
+                                break
+                            idx += 1
+                            uci_moves.append(mv.uci())
+                            if next_node.comment and next_node.comment.strip():
+                                notes_by_idx[str(idx)] = " ".join(next_node.comment.split())
+                            board.push(mv)
+                            node = next_node
+
+                if not pgn_txt and (uci_moves or fen_str):
+                    pgn_txt = self._pgn_from_uci_list(
+                        uci_moves,
+                        event_name=game_title,
+                        white_name=str(g.get("white") or "White"),
+                        black_name=str(g.get("black") or "Black"),
+                        notes_by_idx=notes_by_idx,
+                        fen_str=fen_str,
+                    )
+
+                added_games.append({
+                    "index": slot_num - 1,
+                    "title": game_title,
+                    "label": game_title,
+                    "event": str(g.get("event") or game_title),
+                    "white": str(g.get("white") or "White"),
+                    "black": str(g.get("black") or "Black"),
+                    "result": str(g.get("result") or "*"),
+                    "fen": fen_str,
+                    "has_fen": bool(fen_str and fen_str != chess.STARTING_FEN),
+                    "move_count": len(uci_moves) or int(g.get("move_count") or 0),
+                    "moves": uci_moves,
+                    "notes": notes_by_idx,
+                    "pgn_text": pgn_txt,
+                })
+
+            combined_games = existing_games + added_games
+            all_moves = []
+            for g in combined_games:
+                all_moves.extend(g.get("moves") or [])
+
+            last_notes = combined_games[-1].get("notes") or {} if combined_games else {}
+            store[clean_side][clean_name] = {
+                "side": clean_side,
+                "games": combined_games,
+                "moves": all_moves,
+                "notes": last_notes,
+            }
+            self._save_repertoire_store_unlocked(store)
+
+            self.active_repertoire = {"side": clean_side, "name": clean_name}
+            self.pgn_games = [
+                dict(g, index=i, label=g["title"])
+                for i, g in enumerate(combined_games)
+            ]
+            if self.current_game_index is None or self.current_game_index >= len(self.pgn_games):
+                self.current_game_index = 0
+            self.staged_collection_games = []
+            self._bump_unlocked()
+
+            saved_cnt = len(added_games)
+            total_cnt = len(combined_games)
+            return True, (
+                f"Saved all {saved_cnt} game{'s' if saved_cnt != 1 else ''} to "
+                f"{clean_side.title()} collection '{clean_name}' ({total_cnt} total)."
+            )
+
     def add_current_game_to_collection(self, side=None, name=None, game_title=None):
         if side or name:
             return self.save_to_side_collection(side or "white", name or "", game_title=game_title or "")
@@ -1197,15 +1305,81 @@ class ChessBoardSession:
 
     def export_pgn(self, event_name="Chess Studio Line", white_name="White", black_name="Black"):
         with self.lock:
-            if self.staged_collection_games:
-                chunks = [g["pgn_text"].strip() for g in self.staged_collection_games if g.get("pgn_text")]
-                return "\n\n".join(chunks)
             return self._build_pgn_from_node_unlocked(
                 self.root,
                 event_name=event_name,
                 white_name=white_name,
                 black_name=black_name,
             )
+
+    def export_collection_pgn(self):
+        with self.lock:
+            if self.staged_collection_games:
+                chunks = [
+                    str(g.get("pgn_text") or "").strip()
+                    for g in self.staged_collection_games
+                    if str(g.get("pgn_text") or "").strip()
+                ]
+                return "\n\n".join(chunks)
+
+            active = self.active_repertoire
+            if active and isinstance(active, dict):
+                side = (active.get("side") or "").strip().lower()
+                name = (active.get("name") or "").strip()
+                if side in ("white", "black") and name:
+                    store = self._load_repertoire_store_unlocked()
+                    entry = store.get(side, {}).get(name)
+                    if entry:
+                        games = self._normalize_collection_games_unlocked(side, name, entry)
+                        cur_idx = self.current_game_index
+                        chunks = []
+                        for i, g in enumerate(games):
+                            if cur_idx is not None and i == cur_idx:
+                                cur_pgn = self._build_pgn_from_node_unlocked(
+                                    self.root,
+                                    event_name=g.get("title") or g.get("label") or f"Game {i + 1}",
+                                    white_name=g.get("white") or "White",
+                                    black_name=g.get("black") or "Black",
+                                ).strip()
+                                if cur_pgn:
+                                    chunks.append(cur_pgn)
+                                    continue
+                            pgn_txt = str(g.get("pgn_text") or "").strip()
+                            if not pgn_txt:
+                                pgn_txt = self._pgn_from_uci_list(
+                                    g.get("moves") or [],
+                                    event_name=g.get("title") or g.get("label") or f"Game {i + 1}",
+                                    white_name=g.get("white") or "White",
+                                    black_name=g.get("black") or "Black",
+                                    notes_by_idx=g.get("notes") or {},
+                                    fen_str=g.get("fen") or "",
+                                ).strip()
+                            if pgn_txt:
+                                chunks.append(pgn_txt)
+                        if chunks:
+                            return "\n\n".join(chunks)
+
+            if self.pgn_games:
+                cur_idx = self.current_game_index
+                chunks = []
+                for i, g in enumerate(self.pgn_games):
+                    if cur_idx is not None and i == cur_idx:
+                        cur_pgn = self._build_pgn_from_node_unlocked(
+                            self.root,
+                            event_name=g.get("title") or g.get("label") or f"Game {i + 1}",
+                            white_name=g.get("white") or "White",
+                            black_name=g.get("black") or "Black",
+                        ).strip()
+                        if cur_pgn:
+                            chunks.append(cur_pgn)
+                            continue
+                    pgn_txt = str(g.get("pgn_text") or "").strip()
+                    if pgn_txt:
+                        chunks.append(pgn_txt)
+                if chunks:
+                    return "\n\n".join(chunks)
+
+            return self._build_pgn_from_node_unlocked(self.root)
 
     def import_pgn(self, pgn_text):
         cleaned = (pgn_text or "").strip()
@@ -1383,6 +1557,107 @@ class ChessBoardSession:
             self._rebuild_display_board_unlocked()
             self._bump_unlocked()
             return True
+
+    def trigger_auto_response_from_current_position(self):
+        """Triggers a repertoire reply immediately from the current board position
+        when Auto Response is switched on, without requiring a new move first.
+        """
+        with self.lock:
+            self.last_reply_san = ""
+            self.last_reply_spoken = ""
+
+            if self.display_board.is_game_over():
+                return {
+                    "ok": False,
+                    "status": "game_over",
+                    "message": "",
+                    "reply_san": "",
+                    "reply_spoken": "",
+                    "at_branch_end": True,
+                    "has_more_branches": self._has_unexplored_sibling_branch_unlocked(),
+                }
+
+            valid_replies = [
+                c for c in self.current_node.children
+                if c.move is not None and c.move in self.display_board.legal_moves
+            ]
+
+            if not valid_replies:
+                at_branch_end = len(self.current_node.children) == 0
+                has_more_branches = self._has_unexplored_sibling_branch_unlocked()
+                msg = ""
+                spoken = ""
+                if at_branch_end and self.current_node is not self.root:
+                    is_main_line = (
+                        self.current_node.parent is not None
+                        and len(self.current_node.parent.children) > 0
+                        and self.current_node.parent.children[0] is self.current_node
+                    )
+                    line_label = "Main branch" if is_main_line else "Branch"
+                    if has_more_branches:
+                        msg = f"{line_label} ended. Say 'next branch' to continue."
+                        spoken = f"{line_label} ended. Say next branch to continue."
+                    else:
+                        msg = f"{line_label} ended. No more branches left."
+                        spoken = f"{line_label} ended. No more branches left."
+
+                self.last_reply_spoken = spoken
+                return {
+                    "ok": False,
+                    "status": "no_reply_here",
+                    "message": msg,
+                    "reply_san": "",
+                    "reply_spoken": spoken,
+                    "at_branch_end": at_branch_end,
+                    "has_more_branches": has_more_branches,
+                }
+
+            unexplored_replies = [c for c in valid_replies if c.id not in self.explored_node_ids]
+            reply_child = random.choice(unexplored_replies or valid_replies)
+            reply_san = reply_child.san
+            self.current_node = reply_child
+            self._mark_current_path_explored_unlocked()
+            self._rebuild_display_board_unlocked()
+
+            self.last_reply_san = reply_san
+            self.last_reply_spoken = san_to_spoken(reply_san)
+            reply_msg = f"Repertoire reply: {reply_san}"
+
+            at_branch_end = len(self.current_node.children) == 0
+            has_more_branches = self._has_unexplored_sibling_branch_unlocked()
+            end_msg = ""
+            end_spoken = ""
+
+            if at_branch_end:
+                is_main_line = (
+                    self.current_node.parent is not None
+                    and len(self.current_node.parent.children) > 0
+                    and self.current_node.parent.children[0] is self.current_node
+                )
+                line_label = "Main branch" if is_main_line else "Branch"
+                if has_more_branches:
+                    end_msg = f"{line_label} ended. Say 'next branch' to continue."
+                    end_spoken = f"{line_label} ended. Say next branch to continue."
+                else:
+                    end_msg = f"{line_label} ended. No more branches left."
+                    end_spoken = f"{line_label} ended. No more branches left."
+
+                reply_msg = f"{reply_msg} — {end_msg}"
+                self.last_reply_spoken = (
+                    f"{self.last_reply_spoken}. {end_spoken}"
+                    if self.last_reply_spoken else end_spoken
+                )
+
+            self._bump_unlocked()
+            return {
+                "ok": True,
+                "status": "ok",
+                "message": reply_msg,
+                "reply_san": self.last_reply_san,
+                "reply_spoken": self.last_reply_spoken,
+                "at_branch_end": at_branch_end,
+                "has_more_branches": has_more_branches,
+            }
 
     def practice_repertoire_move(self, move_uci, auto_reply=False):
         with self.lock:
