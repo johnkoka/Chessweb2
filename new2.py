@@ -7,6 +7,7 @@ import threading
 from functools import wraps
 from flask import Flask, jsonify, render_template_string, request, session as flask_session
 import db
+import review
 from new1 import ChessBoardSession
 
 app = Flask(__name__)
@@ -7260,9 +7261,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }, 30);
     }
   </script>
+<a id="reviewBadge" href="/review" style="display:none;position:fixed;left:12px;bottom:12px;z-index:9999;background:#4c8bf5;color:#fff;padding:10px 14px;border-radius:999px;font:600 14px system-ui,sans-serif;text-decoration:none;box-shadow:0 2px 8px rgba(0,0,0,.4)"></a>
+<script>
+fetch("/review/summary").then(r=>r.ok?r.json():null).then(s=>{if(!s||!s.total)return;
+const b=document.getElementById("reviewBadge");b.textContent="Review \u00b7 "+s.due+" due";b.style.display="block"}).catch(()=>{});
+</script>
 </body>
 </html>
 """
+
+review.register(app, _current_user, require_auth_api)
+
 
 @app.teardown_request
 def _clear_request_user(_exc):

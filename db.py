@@ -96,6 +96,26 @@ SCHEMA = [
         data TEXT NOT NULL,
         PRIMARY KEY (username, lesson_id)
     )""",
+    """CREATE TABLE IF NOT EXISTS review_cards (
+        username TEXT NOT NULL,
+        card_id TEXT NOT NULL,
+        side TEXT NOT NULL,
+        collection TEXT NOT NULL,
+        fen TEXT NOT NULL,
+        accepted TEXT NOT NULL,
+        line TEXT NOT NULL,
+        last_uci TEXT NOT NULL,
+        level INTEGER NOT NULL DEFAULT 0,
+        due_ts BIGINT NOT NULL DEFAULT 0,
+        reps INTEGER NOT NULL DEFAULT 0,
+        lapses INTEGER NOT NULL DEFAULT 0,
+        last_ts BIGINT NOT NULL DEFAULT 0,
+        PRIMARY KEY (username, card_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS review_sync (
+        username TEXT PRIMARY KEY,
+        digest TEXT NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS curriculum (
         id INTEGER PRIMARY KEY,
         data TEXT NOT NULL
@@ -217,3 +237,103 @@ def save_curriculum(obj):
                "ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data"),
             (payload,),
         )
+
+
+# ------------------------------------------------------- spaced repetition
+_CARD_COLS = "card_id, side, collection, fen, accepted, line, last_uci, level, due_ts, reps, lapses"
+
+
+def _card_row(r):
+    return {
+        "card_id": r[0], "side": r[1], "collection": r[2], "fen": r[3],
+        "accepted": json.loads(r[4]), "line": r[5], "last_uci": r[6],
+        "level": r[7], "due_ts": r[8], "reps": r[9], "lapses": r[10],
+    }
+
+
+def get_review_digest(username):
+    with _cursor() as cur:
+        cur.execute(_q("SELECT digest FROM review_sync WHERE username = %s"), (username,))
+        row = cur.fetchone()
+    return row[0] if row else None
+
+
+def set_review_digest(username, digest):
+    with _cursor() as cur:
+        cur.execute(
+            _q("INSERT INTO review_sync (username, digest) VALUES (%s, %s) "
+               "ON CONFLICT (username) DO UPDATE SET digest = EXCLUDED.digest"),
+            (username, digest),
+        )
+
+
+def review_sync(username, cards, now_ts):
+    """Make this user's cards match `cards` {card_id: dict}. Keeps the schedule of
+    cards that still exist, adds new ones (due now), removes cards no longer in a repertoire."""
+    with _cursor() as cur:
+        cur.execute(_q("SELECT card_id FROM review_cards WHERE username = %s"), (username,))
+        existing = {r[0] for r in cur.fetchall()}
+        new_rows, upd_rows = [], []
+        for cid, c in cards.items():
+            acc = json.dumps(c["accepted"], ensure_ascii=False)
+            if cid in existing:
+                upd_rows.append((c["side"], c["collection"], c["fen"], acc, c["line"], c["last_uci"], username, cid))
+            else:
+                new_rows.append((username, cid, c["side"], c["collection"], c["fen"], acc, c["line"], c["last_uci"], now_ts))
+        gone = [(username, cid) for cid in existing if cid not in cards]
+        if new_rows:
+            cur.executemany(_q(
+                "INSERT INTO review_cards (username, card_id, side, collection, fen, accepted, line, last_uci, due_ts) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)"), new_rows)
+        if upd_rows:
+            cur.executemany(_q(
+                "UPDATE review_cards SET side=%s, collection=%s, fen=%s, accepted=%s, line=%s, last_uci=%s "
+                "WHERE username=%s AND card_id=%s"), upd_rows)
+        if gone:
+            cur.executemany(_q("DELETE FROM review_cards WHERE username=%s AND card_id=%s"), gone)
+
+
+def review_summary(username, now_ts):
+    with _cursor() as cur:
+        cur.execute(_q(
+            "SELECT side, collection, COUNT(*), SUM(CASE WHEN due_ts <= %s THEN 1 ELSE 0 END) "
+            "FROM review_cards WHERE username = %s GROUP BY side, collection"), (now_ts, username))
+        rows = cur.fetchall()
+        cur.execute(_q("SELECT MIN(due_ts) FROM review_cards WHERE username = %s AND due_ts > %s"), (username, now_ts))
+        nxt = cur.fetchone()
+    cols = [{"side": r[0], "collection": r[1], "total": int(r[2]), "due": int(r[3] or 0)} for r in rows]
+    cols.sort(key=lambda c: (c["side"], c["collection"].lower()))
+    return {"collections": cols, "next_due_ts": nxt[0] if nxt and nxt[0] is not None else None}
+
+
+def review_next(username, now_ts, side=None, collection=None, exclude=None):
+    sql = "SELECT " + _CARD_COLS + " FROM review_cards WHERE username = %s AND due_ts <= %s"
+    args = [username, now_ts]
+    if side and collection:
+        sql += " AND side = %s AND collection = %s"
+        args += [side, collection]
+    cnt_sql, cnt_args = sql.replace("SELECT " + _CARD_COLS, "SELECT COUNT(*)", 1), list(args)
+    if exclude:
+        sql += " AND card_id <> %s"
+        args.append(exclude)
+    sql += " ORDER BY due_ts ASC LIMIT 1"
+    with _cursor() as cur:
+        cur.execute(_q(sql), tuple(args))
+        row = cur.fetchone()
+        cur.execute(_q(cnt_sql), tuple(cnt_args))
+        remaining = int(cur.fetchone()[0])
+    return (_card_row(row) if row else None), remaining
+
+
+def review_get(username, card_id):
+    with _cursor() as cur:
+        cur.execute(_q("SELECT " + _CARD_COLS + " FROM review_cards WHERE username = %s AND card_id = %s"), (username, card_id))
+        row = cur.fetchone()
+    return _card_row(row) if row else None
+
+
+def review_update(username, card_id, level, due_ts, reps_add, lapses_add, last_ts):
+    with _cursor() as cur:
+        cur.execute(_q(
+            "UPDATE review_cards SET level=%s, due_ts=%s, reps=reps+%s, lapses=lapses+%s, last_ts=%s "
+            "WHERE username=%s AND card_id=%s"), (level, due_ts, reps_add, lapses_add, last_ts, username, card_id))
