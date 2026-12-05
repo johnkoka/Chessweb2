@@ -7263,8 +7263,29 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   </script>
 <a id="reviewBadge" href="/review" style="display:none;position:fixed;left:12px;bottom:12px;z-index:9999;background:#4c8bf5;color:#fff;padding:10px 14px;border-radius:999px;font:600 14px system-ui,sans-serif;text-decoration:none;box-shadow:0 2px 8px rgba(0,0,0,.4)"></a>
 <script>
-fetch("/review/summary").then(r=>r.ok?r.json():null).then(s=>{if(!s||!s.total)return;
-const b=document.getElementById("reviewBadge");b.textContent="Review \u00b7 "+s.due+" due";b.style.display="block"}).catch(()=>{});
+(function(){
+  var b=document.getElementById("reviewBadge");
+  function refresh(){
+    fetch("/review/summary").then(function(r){return r.ok?r.json():null}).then(function(s){
+      if(!s||!s.total){b.style.display="none";return}
+      b.textContent="Review \u00b7 "+s.due+" due";b.style.display="block";
+    }).catch(function(){b.style.display="none"});
+  }
+  var origFetch=window.fetch;
+  window.fetch=function(){
+    var p=origFetch.apply(this,arguments);
+    try{
+      var u=String(arguments[0]&&arguments[0].url||arguments[0]);
+      if(/\/(login|register|logout|save_repertoire|save_entire_collection|add_to_collection|delete_repertoire|import_pgn)/.test(u)&&u.indexOf("/review")<0){
+        p.then(function(){setTimeout(refresh,400)},function(){});
+      }
+    }catch(e){}
+    return p;
+  };
+  document.addEventListener("visibilitychange",function(){if(!document.hidden)refresh()});
+  setInterval(function(){if(!document.hidden)refresh()},30000);
+  refresh();
+})();
 </script>
 </body>
 </html>
