@@ -112,6 +112,16 @@ SCHEMA = [
         last_ts BIGINT NOT NULL DEFAULT 0,
         PRIMARY KEY (username, card_id)
     )""",
+    """CREATE TABLE IF NOT EXISTS reminder_settings (
+        username TEXT PRIMARY KEY,
+        email TEXT NOT NULL DEFAULT '',
+        verified INTEGER NOT NULL DEFAULT 0,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        token TEXT NOT NULL,
+        confirm_token TEXT NOT NULL DEFAULT '',
+        last_confirm_ts BIGINT NOT NULL DEFAULT 0,
+        last_sent_ts BIGINT NOT NULL DEFAULT 0
+    )""",
     """CREATE TABLE IF NOT EXISTS review_sync (
         username TEXT PRIMARY KEY,
         digest TEXT NOT NULL
@@ -337,3 +347,48 @@ def review_update(username, card_id, level, due_ts, reps_add, lapses_add, last_t
         cur.execute(_q(
             "UPDATE review_cards SET level=%s, due_ts=%s, reps=reps+%s, lapses=lapses+%s, last_ts=%s "
             "WHERE username=%s AND card_id=%s"), (level, due_ts, reps_add, lapses_add, last_ts, username, card_id))
+
+
+# ------------------------------------------------------- email reminders
+_REM_COLS = "username, email, verified, enabled, token, confirm_token, last_confirm_ts, last_sent_ts"
+
+
+def _rem_row(r):
+    return {"username": r[0], "email": r[1], "verified": bool(r[2]), "enabled": bool(r[3]),
+            "token": r[4], "confirm_token": r[5], "last_confirm_ts": r[6], "last_sent_ts": r[7]}
+
+
+def get_reminder(username):
+    with _cursor() as cur:
+        cur.execute(_q("SELECT " + _REM_COLS + " FROM reminder_settings WHERE username = %s"), (username,))
+        row = cur.fetchone()
+    return _rem_row(row) if row else None
+
+
+def save_reminder(r):
+    with _cursor() as cur:
+        cur.execute(_q(
+            "INSERT INTO reminder_settings (" + _REM_COLS + ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
+            "ON CONFLICT (username) DO UPDATE SET email=EXCLUDED.email, verified=EXCLUDED.verified, "
+            "enabled=EXCLUDED.enabled, confirm_token=EXCLUDED.confirm_token, "
+            "last_confirm_ts=EXCLUDED.last_confirm_ts, last_sent_ts=EXCLUDED.last_sent_ts"),
+            (r["username"], r["email"], int(r["verified"]), int(r["enabled"]), r["token"],
+             r["confirm_token"], r["last_confirm_ts"], r["last_sent_ts"]))
+
+
+def reminder_candidates(now_ts, min_gap_s):
+    """Verified + enabled users with at least one card due and no email in the last min_gap_s."""
+    with _cursor() as cur:
+        cur.execute(_q(
+            "SELECT r.username, r.email, r.token, COUNT(c.card_id) FROM reminder_settings r "
+            "JOIN review_cards c ON c.username = r.username AND c.due_ts <= %s "
+            "WHERE r.enabled = 1 AND r.verified = 1 AND r.email <> '' AND r.last_sent_ts <= %s "
+            "GROUP BY r.username, r.email, r.token HAVING COUNT(c.card_id) > 0"),
+            (now_ts, now_ts - min_gap_s))
+        rows = cur.fetchall()
+    return [{"username": r[0], "email": r[1], "token": r[2], "due": int(r[3])} for r in rows]
+
+
+def mark_reminder_sent(username, ts):
+    with _cursor() as cur:
+        cur.execute(_q("UPDATE reminder_settings SET last_sent_ts = %s WHERE username = %s"), (ts, username))

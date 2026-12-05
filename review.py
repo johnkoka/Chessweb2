@@ -5,8 +5,12 @@ Correct answers push the card further away (1, 3, 7, 16, 35... days);
 wrong answers bring it back immediately.
 """
 import hashlib
+import html as _html
 import io
 import json
+import os
+import re
+import secrets
 import time
 
 import chess
@@ -14,6 +18,7 @@ import chess.pgn
 from flask import jsonify, redirect, request
 
 import db
+import mailer
 
 INTERVAL_DAYS = [0, 1, 3, 7, 16, 35, 70, 140, 270]  # index = level; level 0 = due now
 DAY = 86400
@@ -191,6 +196,74 @@ def register(app, current_user, require_auth_api):
                         "accepted": [a["san"] for a in card["accepted"]],
                         "accepted_uci": [a["uci"] for a in card["accepted"]]})
 
+    # ------------------------------------------------------------ email reminders
+    EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,255}\.[^@\s]{2,}$")
+
+    def _settings_json(r):
+        return {"status": "ok", "email": r["email"] if r else "", "verified": bool(r and r["verified"]),
+                "enabled": bool(r and r["enabled"]), "email_ready": mailer.is_configured()}
+
+    def _page(msg):
+        return ("<!DOCTYPE html><meta name=viewport content='width=device-width,initial-scale=1'>"
+                "<body style='font-family:system-ui;max-width:480px;margin:40px auto;padding:0 16px'>"
+                f"<p>{_html.escape(msg)}</p><p><a href='/review'>Go to review</a></p></body>")
+
+    @app.route("/review/settings", methods=["GET", "POST"])
+    @require_auth_api
+    def review_settings():
+        user, now = current_user(), int(time.time())
+        r = db.get_reminder(user)
+        if request.method == "GET":
+            return jsonify(_settings_json(r))
+        data = request.get_json(silent=True) or {}
+        email = str(data.get("email") or "").strip().lower()
+        enabled = bool(data.get("enabled"))
+        if email and not EMAIL_RE.match(email):
+            return jsonify({"status": "error", "message": "That email address doesn't look right."}), 400
+        r = r or {"username": user, "email": "", "verified": False, "enabled": False,
+                  "token": secrets.token_urlsafe(24), "confirm_token": "", "last_confirm_ts": 0, "last_sent_ts": 0}
+        note = ""
+        if email != r["email"]:
+            if email and now - r["last_confirm_ts"] < 3600:
+                return jsonify({"status": "error", "message": "Please wait an hour before changing the email again."}), 429
+            r.update(email=email, verified=False, confirm_token=secrets.token_urlsafe(24) if email else "")
+            if email:
+                base = (os.environ.get('APP_BASE_URL') or request.host_url).rstrip('/')
+                link = f"{base}/review/confirm?u={user}&t={r['confirm_token']}"
+                ok, err = mailer.send_email(
+                    email, "Confirm your review reminders",
+                    f"<p>Confirm that you want daily review reminders:</p><p><a href='{link}'>Yes, send me reminders</a></p>"
+                    "<p>If this wasn't you, ignore this email.</p>",
+                    f"Confirm your review reminders: {link}\nIf this wasn't you, ignore this email.")
+                r["last_confirm_ts"] = now
+                note = "We sent you a confirmation email. Click the link in it." if ok else (err or "Could not send the email.")
+        r["enabled"] = enabled and bool(email)
+        db.save_reminder(r)
+        out = _settings_json(r)
+        out["note"] = note
+        return jsonify(out)
+
+    @app.route("/review/confirm")
+    def review_confirm():
+        r = db.get_reminder(str(request.args.get("u") or ""))
+        t = str(request.args.get("t") or "")
+        if not r or not r["confirm_token"] or not secrets.compare_digest(r["confirm_token"], t):
+            return _page("This confirmation link isn't valid any more."), 400
+        r.update(verified=True, enabled=True, confirm_token="")
+        db.save_reminder(r)
+        return _page("Thanks! Daily reminders are switched on.")
+
+    @app.route("/review/unsubscribe")
+    def review_unsubscribe():
+        r = db.get_reminder(str(request.args.get("u") or ""))
+        t = str(request.args.get("t") or "")
+        if not r or not secrets.compare_digest(r["token"], t):
+            return _page("This link isn't valid."), 400
+        r["enabled"] = False
+        db.save_reminder(r)
+        return _page("You won't get reminder emails any more.")
+
+
 
 REVIEW_HTML = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -214,6 +287,10 @@ button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 </style></head><body><div class="wrap">
 <div class="top"><a class="back" href="/">&larr; Board</a><span id="count" class="muted"></span>
 <select id="pick"></select></div>
+<details id="rem" style="margin-bottom:10px"><summary>📧 Email reminders</summary>
+<div style="padding:8px 0"><input id="em" type="email" placeholder="you@example.com" style="width:100%;padding:8px;border-radius:8px;border:1px solid #888;background:var(--card);color:var(--fg)">
+<label style="display:block;margin:8px 0"><input id="en" type="checkbox"> Email me a daily reminder when lines are due</label>
+<button id="sv" class="primary">Save</button> <span id="rs" class="muted"></span></div></details>
 <div id="board"></div>
 <div id="line" class="muted"></div><div id="msg"></div>
 <button id="cont" class="primary" style="display:none">Continue</button>
@@ -258,5 +335,10 @@ async function init(){const s=await fetch("/review/summary").then(r=>r.json());
  p.onchange=()=>load(null);
  if(!s.total){$("msg").textContent="No cards yet. Save a repertoire on the board first, then come back.";draw();return}
  load(null)}
+function showRem(r,note){$("em").value=r.email||"";$("en").checked=!!r.enabled;
+ $("rs").textContent=note||(!r.email?"":r.verified?"Confirmed \u2713":"Waiting for you to confirm by email")}
+fetch("/review/settings").then(r=>r.json()).then(r=>showRem(r)).catch(()=>{});
+$("sv").onclick=async()=>{const r=await post("/review/settings",{email:$("em").value,enabled:$("en").checked});
+ if(r.status=="error"){$("rs").textContent=r.message}else{showRem(r,r.note)}};
 init();
 </script></body></html>"""
