@@ -426,6 +426,39 @@ class MoveNode:
         return chain
 
 
+# ---- One long-lived Stockfish process, reused for every request -------------
+# (Starting a new engine for every move costs seconds on a small server.)
+_ENGINE_LOCK = threading.Lock()
+_SHARED_ENGINE = {"engine": None, "path": None}
+
+
+def _close_shared_engine_unlocked():
+    eng = _SHARED_ENGINE.get("engine")
+    _SHARED_ENGINE["engine"] = None
+    _SHARED_ENGINE["path"] = None
+    if eng is not None:
+        try:
+            eng.quit()
+        except Exception:
+            pass
+
+
+def run_engine(sf_path, fn):
+    """Call fn(engine) on the shared Stockfish process; restart it once if it died."""
+    with _ENGINE_LOCK:
+        for attempt in (1, 2):
+            try:
+                if _SHARED_ENGINE["engine"] is None or _SHARED_ENGINE["path"] != sf_path:
+                    _close_shared_engine_unlocked()
+                    _SHARED_ENGINE["engine"] = chess.engine.SimpleEngine.popen_uci(sf_path)
+                    _SHARED_ENGINE["path"] = sf_path
+                return fn(_SHARED_ENGINE["engine"])
+            except Exception:
+                _close_shared_engine_unlocked()
+                if attempt == 2:
+                    raise
+
+
 class ChessBoardSession:
     """Manages a branching chess move tree, notes, Stockfish eval, repertoires, and PGN."""
 
@@ -1505,19 +1538,11 @@ class ChessBoardSession:
                 self.last_eval = eval_data
             return eval_data
 
-        engine = None
         try:
-            engine = chess.engine.SimpleEngine.popen_uci(sf_path)
-            info = engine.analyse(board_copy, chess.engine.Limit(depth=depth, time=movetime))
+            info = run_engine(sf_path, lambda eng: eng.analyse(board_copy, chess.engine.Limit(depth=depth, time=movetime)))
             eval_data = self._score_to_eval_dict(info.get("score"), board_copy.turn)
         except Exception:
             eval_data = {"label": "Err", "white_pct": 50, "engine_ready": False}
-        finally:
-            if engine is not None:
-                try:
-                    engine.quit()
-                except Exception:
-                    pass
 
         with self.lock:
             self.last_eval = eval_data
@@ -1779,19 +1804,11 @@ class ChessBoardSession:
         if not sf_path:
             return False
 
-        engine = None
         try:
-            engine = chess.engine.SimpleEngine.popen_uci(sf_path)
-            result = engine.play(board_copy, chess.engine.Limit(depth=depth, time=movetime))
+            result = run_engine(sf_path, lambda eng: eng.play(board_copy, chess.engine.Limit(depth=depth, time=movetime)))
             best_move = result.move
         except Exception:
             return False
-        finally:
-            if engine is not None:
-                try:
-                    engine.quit()
-                except Exception:
-                    pass
 
         if not best_move:
             return False
