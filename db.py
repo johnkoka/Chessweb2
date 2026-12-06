@@ -122,9 +122,30 @@ SCHEMA = [
         last_confirm_ts BIGINT NOT NULL DEFAULT 0,
         last_sent_ts BIGINT NOT NULL DEFAULT 0
     )""",
+    """CREATE TABLE IF NOT EXISTS review_lines (
+        username TEXT NOT NULL,
+        line_id TEXT NOT NULL,
+        side TEXT NOT NULL,
+        collection TEXT NOT NULL,
+        title TEXT NOT NULL,
+        cards TEXT NOT NULL,
+        data TEXT NOT NULL,
+        PRIMARY KEY (username, line_id)
+    )""",
     """CREATE TABLE IF NOT EXISTS review_sync (
         username TEXT PRIMARY KEY,
         digest TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS review_prefs (
+        username TEXT PRIMARY KEY,
+        daily_limit INTEGER NOT NULL DEFAULT 2
+    )""",
+    """CREATE TABLE IF NOT EXISTS review_games (
+        username TEXT NOT NULL,
+        game_key TEXT NOT NULL,
+        stage INTEGER NOT NULL DEFAULT 0,
+        last_turn BIGINT NOT NULL DEFAULT 0,
+        PRIMARY KEY (username, game_key)
     )""",
     """CREATE TABLE IF NOT EXISTS curriculum (
         id INTEGER PRIMARY KEY,
@@ -141,6 +162,19 @@ def init_db():
         with _cursor() as cur:
             for stmt in SCHEMA:
                 cur.execute(stmt)
+        for stmt in (
+            "ALTER TABLE review_games ADD COLUMN failed INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE review_games ADD COLUMN fail_days INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE review_prefs ADD COLUMN send_hour INTEGER NOT NULL DEFAULT 8",
+            "ALTER TABLE review_prefs ADD COLUMN send_days TEXT NOT NULL DEFAULT '0123456'",
+            "ALTER TABLE review_prefs ADD COLUMN tz TEXT NOT NULL DEFAULT 'Australia/Sydney'",
+            "ALTER TABLE review_prefs ADD COLUMN tz_offset INTEGER NOT NULL DEFAULT 660",
+        ):
+            try:
+                with _cursor() as cur:
+                    cur.execute(stmt.replace("ADD COLUMN", "ADD COLUMN IF NOT EXISTS") if USE_PG else stmt)
+            except Exception:
+                pass  # column already exists
         _init_done = True
 
 
@@ -171,7 +205,7 @@ def create_user(username, salt, password_hash):
 
 # ---------------------------------------------------------- repertoires
 def load_repertoire_store(username):
-    store = {"white": {}, "black": {}}
+    store = {"white": {}, "black": {}, "general": {}}
     if not username:
         return store
     with _cursor() as cur:
@@ -192,7 +226,7 @@ def save_repertoire_store(username, store):
         return False
     with _cursor() as cur:
         cur.execute(_q("DELETE FROM repertoires WHERE username = %s"), (username,))
-        for side in ("white", "black"):
+        for side in ("white", "black", "general"):
             for name, entry in (store.get(side) or {}).items():
                 cur.execute(
                     _q("INSERT INTO repertoires (username, side, name, data) VALUES (%s, %s, %s, %s)"),
@@ -380,15 +414,130 @@ def reminder_candidates(now_ts, min_gap_s):
     """Verified + enabled users with at least one card due and no email in the last min_gap_s."""
     with _cursor() as cur:
         cur.execute(_q(
-            "SELECT r.username, r.email, r.token, COUNT(c.card_id) FROM reminder_settings r "
+            "SELECT r.username, r.email, r.token, COUNT(c.card_id), r.last_sent_ts FROM reminder_settings r "
             "JOIN review_cards c ON c.username = r.username AND c.due_ts <= %s "
             "WHERE r.enabled = 1 AND r.verified = 1 AND r.email <> '' AND r.last_sent_ts <= %s "
-            "GROUP BY r.username, r.email, r.token HAVING COUNT(c.card_id) > 0"),
+            "GROUP BY r.username, r.email, r.token, r.last_sent_ts HAVING COUNT(c.card_id) > 0"),
             (now_ts, now_ts - min_gap_s))
         rows = cur.fetchall()
-    return [{"username": r[0], "email": r[1], "token": r[2], "due": int(r[3])} for r in rows]
+    return [{"username": r[0], "email": r[1], "token": r[2], "due": int(r[3]), "last_sent_ts": int(r[4] or 0)} for r in rows]
 
 
 def mark_reminder_sent(username, ts):
     with _cursor() as cur:
         cur.execute(_q("UPDATE reminder_settings SET last_sent_ts = %s WHERE username = %s"), (ts, username))
+
+
+# ------------------------------------------------------- review lines
+def review_replace_lines(username, lines):
+    """lines: list of dicts {line_id, side, collection, title, cards:[card ids], data:{...}}"""
+    rows = [(username, l["line_id"], l["side"], l["collection"], l["title"],
+             json.dumps({"ids": l["cards"], "g": l.get("gkey", ""), "k": l.get("k", 0), "gt": l.get("gtitle", "")}),
+             json.dumps(l["data"], ensure_ascii=False)) for l in lines]
+    with _cursor() as cur:
+        cur.execute(_q("DELETE FROM review_lines WHERE username = %s"), (username,))
+        if rows:
+            cur.executemany(_q(
+                "INSERT INTO review_lines (username, line_id, side, collection, title, cards, data) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s)"), rows)
+
+
+def review_due_card_ids(username, now_ts):
+    with _cursor() as cur:
+        cur.execute(_q("SELECT card_id FROM review_cards WHERE username = %s AND due_ts <= %s"), (username, now_ts))
+        return {r[0] for r in cur.fetchall()}
+
+
+def review_lines_with_due(username, now_ts, side=None, collection=None):
+    with _cursor() as cur:
+        cur.execute(_q("SELECT card_id, due_ts, reps FROM review_cards WHERE username = %s"), (username,))
+        crow = cur.fetchall()
+    due = {r[0] for r in crow if r[1] <= now_ts}
+    seen = {r[0] for r in crow if (r[2] or 0) > 0}
+    sql = "SELECT line_id, side, collection, title, cards FROM review_lines WHERE username = %s"
+    args = [username]
+    if side and collection:
+        sql += " AND side = %s AND collection = %s"
+        args += [side, collection]
+    with _cursor() as cur:
+        cur.execute(_q(sql), tuple(args))
+        rows = cur.fetchall()
+    out = []
+    for line_id, sd, coll, title, cards in rows:
+        meta = json.loads(cards)
+        if isinstance(meta, list):
+            meta = {"ids": meta, "g": line_id, "k": 0, "gt": title}
+        ids = meta.get("ids") or []
+        out.append({"line_id": line_id, "side": sd, "collection": coll, "title": title,
+                    "gkey": meta.get("g") or line_id, "k": int(meta.get("k") or 0),
+                    "gtitle": meta.get("gt") or title,
+                    "total": len(ids), "due": sum(1 for c in ids if c in due),
+                    "started": any(c in seen for c in ids)})
+    return out
+
+
+def get_daily_limit(username):
+    with _cursor() as cur:
+        cur.execute(_q("SELECT daily_limit FROM review_prefs WHERE username = %s"), (username,))
+        row = cur.fetchone()
+    return max(2, min(5, int(row[0]))) if row else 2
+
+
+def set_daily_limit(username, n):
+    with _cursor() as cur:
+        cur.execute(
+            _q("INSERT INTO review_prefs (username, daily_limit) VALUES (%s, %s) "
+               "ON CONFLICT (username) DO UPDATE SET daily_limit = EXCLUDED.daily_limit"),
+            (username, int(n)))
+
+
+def review_get_line(username, line_id):
+    with _cursor() as cur:
+        cur.execute(_q("SELECT side, collection, title, data, cards FROM review_lines WHERE username = %s AND line_id = %s"),
+                    (username, line_id))
+        row = cur.fetchone()
+    if not row:
+        return None
+    meta = json.loads(row[4])
+    if isinstance(meta, list):
+        meta = {"g": line_id, "k": 0}
+    return {"side": row[0], "collection": row[1], "title": row[2], "data": json.loads(row[3]),
+            "gkey": meta.get("g") or line_id, "k": int(meta.get("k") or 0)}
+
+
+def get_game_states(username):
+    with _cursor() as cur:
+        cur.execute(_q("SELECT game_key, stage, last_turn, failed, fail_days FROM review_games WHERE username = %s"), (username,))
+        return {r[0]: {"stage": int(r[1]), "last_turn": int(r[2]), "failed": int(r[3] or 0),
+                       "fail_days": int(r[4] or 1)} for r in cur.fetchall()}
+
+
+def set_game_state(username, game_key, stage, last_turn, failed=0, fail_days=1):
+    with _cursor() as cur:
+        cur.execute(
+            _q("INSERT INTO review_games (username, game_key, stage, last_turn, failed, fail_days) "
+               "VALUES (%s, %s, %s, %s, %s, %s) "
+               "ON CONFLICT (username, game_key) DO UPDATE SET stage = EXCLUDED.stage, "
+               "last_turn = EXCLUDED.last_turn, failed = EXCLUDED.failed, fail_days = EXCLUDED.fail_days"),
+            (username, game_key, int(stage), int(last_turn), int(failed), int(fail_days)))
+
+
+def get_prefs(username):
+    with _cursor() as cur:
+        cur.execute(_q("SELECT daily_limit, send_hour, send_days, tz, tz_offset FROM review_prefs WHERE username = %s"),
+                    (username,))
+        row = cur.fetchone()
+    if not row:
+        return {"daily_limit": 2, "send_hour": 8, "send_days": "0123456", "tz": "Australia/Sydney", "tz_offset": 660}
+    return {"daily_limit": max(2, min(5, int(row[0]))), "send_hour": int(row[1]), "send_days": row[2],
+            "tz": row[3], "tz_offset": int(row[4])}
+
+
+def set_send_prefs(username, hour, days, tz, tz_offset):
+    with _cursor() as cur:
+        cur.execute(
+            _q("INSERT INTO review_prefs (username, daily_limit, send_hour, send_days, tz, tz_offset) "
+               "VALUES (%s, 2, %s, %s, %s, %s) "
+               "ON CONFLICT (username) DO UPDATE SET send_hour = EXCLUDED.send_hour, send_days = EXCLUDED.send_days, "
+               "tz = EXCLUDED.tz, tz_offset = EXCLUDED.tz_offset"),
+            (username, int(hour), days, tz, int(tz_offset)))

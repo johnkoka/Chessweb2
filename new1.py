@@ -428,6 +428,7 @@ class MoveNode:
 
 # ---- One long-lived Stockfish process, reused for every request -------------
 # (Starting a new engine for every move costs seconds on a small server.)
+COLLECTION_SIDES = ("white", "black", "general")
 _ENGINE_LOCK = threading.Lock()
 _SHARED_ENGINE = {"engine": None, "path": None}
 
@@ -620,11 +621,11 @@ class ChessBoardSession:
     def _load_repertoire_store_unlocked(self):
         owner = self._repertoire_owner()
         if not owner:
-            return {"white": {}, "black": {}}
+            return {"white": {}, "black": {}, "general": {}}
         try:
             return db.load_repertoire_store(owner)
         except Exception:
-            return {"white": {}, "black": {}}
+            return {"white": {}, "black": {}, "general": {}}
 
     def _save_repertoire_store_unlocked(self, store):
         owner = self._repertoire_owner()
@@ -680,6 +681,7 @@ class ChessBoardSession:
                         "moves": moves,
                         "notes": notes,
                         "pgn_text": pgn_txt,
+                        "flipped": (bool(g.get("flipped")) if isinstance(g.get("flipped"), bool) else None),
                     })
             if normalized:
                 return normalized
@@ -752,12 +754,13 @@ class ChessBoardSession:
     def list_repertoires(self):
         with self.lock:
             store = self._load_repertoire_store_unlocked()
-            out = {"white": [], "black": []}
-            for side in ("white", "black"):
-                for name, entry in sorted(store[side].items(), key=lambda kv: kv[0].lower()):
+            out = {"white": [], "black": [], "general": []}
+            for side in COLLECTION_SIDES:
+                for name, entry in sorted((store.get(side) or {}).items(), key=lambda kv: kv[0].lower()):
                     games = self._normalize_collection_games_unlocked(side, name, entry)
                     total_moves = sum(int(g.get("move_count") or 0) for g in games)
                     out[side].append({
+                        "kind": "game" if (isinstance(entry, dict) and entry.get("kind") == "game") else "collection",
                         "name": name,
                         "side": side,
                         "game_count": len(games),
@@ -888,6 +891,7 @@ class ChessBoardSession:
             "moves": uci_moves,
             "notes": notes_by_idx,
             "pgn_text": pgn_str,
+            "flipped": bool(getattr(self, "board_flipped", False)),
         }
 
     def set_free_edit_mode(self, enabled):
@@ -983,7 +987,7 @@ class ChessBoardSession:
 
             side = (active.get("side") or "").strip().lower()
             name = (active.get("name") or "").strip()
-            if side not in ("white", "black") or not name:
+            if side not in COLLECTION_SIDES or not name:
                 return False, "No active collection selected."
 
             store = self._load_repertoire_store_unlocked()
@@ -1011,6 +1015,7 @@ class ChessBoardSession:
 
             store[side][name] = {
                 "side": side,
+                "kind": "game" if (isinstance(entry, dict) and entry.get("kind") == "game") else "collection",
                 "games": games,
                 "moves": all_moves,
                 "notes": updated_game.get("notes") or {},
@@ -1046,14 +1051,17 @@ class ChessBoardSession:
             self._bump_unlocked()
             return True, f"Deleted move {deleted_san} and its continuation."
 
-    def save_to_side_collection(self, side, name, game_title=""):
+    def save_to_side_collection(self, side, name, game_title="", standalone=False):
         clean_side = (side or "").strip().lower()
         clean_name = " ".join((name or "").strip().split())
         clean_game_title = " ".join((game_title or "").strip().split())
-        if clean_side not in ("white", "black"):
-            return False, "Choose White or Black first."
+        if clean_side not in COLLECTION_SIDES:
+            return False, "Choose White, Black or General first."
+        if standalone:
+            clean_name = clean_game_title or clean_name
         if not clean_name:
-            return False, "Select an existing collection or enter a new collection name."
+            return False, ("Enter a name for the game." if standalone else
+                           "Select an existing collection or enter a new collection name.")
 
         with self.lock:
             has_tree_moves = bool(self.root.children)
@@ -1063,6 +1071,12 @@ class ChessBoardSession:
 
             store = self._load_repertoire_store_unlocked()
             existing_entry = store[clean_side].get(clean_name)
+            if standalone:
+                if existing_entry:
+                    return False, f"'{clean_name}' already exists in {clean_side.title()}. Choose a different name."
+                existing_entry = None
+            elif isinstance(existing_entry, dict) and existing_entry.get("kind") == "game":
+                return False, f"'{clean_name}' is an individual game, not a collection."
             existing_games = self._normalize_collection_games_unlocked(clean_side, clean_name, existing_entry)
 
             new_game = self._snapshot_current_game_for_collection_unlocked(
@@ -1079,6 +1093,7 @@ class ChessBoardSession:
 
             store[clean_side][clean_name] = {
                 "side": clean_side,
+                "kind": "game" if standalone else "collection",
                 "games": existing_games,
                 "moves": all_moves,
                 "notes": new_game.get("notes") or {},
@@ -1091,6 +1106,8 @@ class ChessBoardSession:
                 for i, g in enumerate(existing_games)
             ]
             self.current_game_index = len(existing_games) - 1
+            if standalone:
+                return True, f"Saved game '{clean_name}' to {clean_side.title()}."
             self.staged_collection_games = []
             self._bump_unlocked()
 
@@ -1098,12 +1115,35 @@ class ChessBoardSession:
             saved_title = new_game["title"]
             return True, f"Saved '{saved_title}' to {clean_side.title()} collection '{clean_name}' ({count} game{'s' if count != 1 else ''})."
 
+    def create_collection(self, side, name, game_title=""):
+        """Creates a new collection. If the board has moves, they become its first game;
+        otherwise an empty collection is created (games can be added later)."""
+        clean_side = (side or "").strip().lower()
+        clean_name = " ".join((name or "").strip().split())
+        if clean_side not in COLLECTION_SIDES:
+            return False, "Choose White, Black or General first."
+        if not clean_name:
+            return False, "Enter a name for the new collection."
+        with self.lock:
+            store = self._load_repertoire_store_unlocked()
+            if clean_name in (store.get(clean_side) or {}):
+                return False, f"'{clean_name}' already exists in {clean_side.title()}. Use Save Game / Line to add to it."
+            has_moves = bool(self.root.children) or bool(self.start_fen and self.start_fen != chess.STARTING_FEN)
+            if not has_moves:
+                store.setdefault(clean_side, {})[clean_name] = {
+                    "side": clean_side, "kind": "collection", "games": [], "moves": [], "notes": {},
+                }
+                self._save_repertoire_store_unlocked(store)
+                self._bump_unlocked()
+                return True, f"Created empty {clean_side.title()} collection '{clean_name}'."
+        return self.save_to_side_collection(clean_side, clean_name, game_title=game_title or "")
+
     def save_entire_pgn_collection(self, side, name):
         """Saves all games currently loaded in self.pgn_games at once into a side collection."""
         clean_side = (side or "").strip().lower()
         clean_name = " ".join((name or "").strip().split())
-        if clean_side not in ("white", "black"):
-            return False, "Choose White or Black first."
+        if clean_side not in COLLECTION_SIDES:
+            return False, "Choose White, Black or General first."
         if not clean_name:
             return False, "Select an existing collection or enter a new collection name."
 
@@ -1113,6 +1153,8 @@ class ChessBoardSession:
 
             store = self._load_repertoire_store_unlocked()
             existing_entry = store[clean_side].get(clean_name)
+            if isinstance(existing_entry, dict) and existing_entry.get("kind") == "game":
+                return False, f"'{clean_name}' is an individual game, not a collection."
             existing_games = self._normalize_collection_games_unlocked(clean_side, clean_name, existing_entry)
 
             added_games = []
@@ -1183,6 +1225,7 @@ class ChessBoardSession:
             last_notes = combined_games[-1].get("notes") or {} if combined_games else {}
             store[clean_side][clean_name] = {
                 "side": clean_side,
+                "kind": "collection",
                 "games": combined_games,
                 "moves": all_moves,
                 "notes": last_notes,
@@ -1206,9 +1249,9 @@ class ChessBoardSession:
                 f"{clean_side.title()} collection '{clean_name}' ({total_cnt} total)."
             )
 
-    def add_current_game_to_collection(self, side=None, name=None, game_title=None):
-        if side or name:
-            return self.save_to_side_collection(side or "white", name or "", game_title=game_title or "")
+    def add_current_game_to_collection(self, side=None, name=None, game_title=None, standalone=False):
+        if side or name or standalone:
+            return self.save_to_side_collection(side or "white", name or "", game_title=game_title or "", standalone=bool(standalone))
 
         with self.lock:
             pgn_str = self._build_pgn_from_node_unlocked(self.root).strip()
@@ -1248,7 +1291,7 @@ class ChessBoardSession:
     def load_repertoire(self, side, name):
         clean_side = (side or "").strip().lower()
         clean_name = (name or "").strip()
-        if clean_side not in ("white", "black") or not clean_name:
+        if clean_side not in COLLECTION_SIDES or not clean_name:
             return False, "Invalid collection selection."
 
         with self.lock:
@@ -1314,10 +1357,33 @@ class ChessBoardSession:
                 return True, f"Loaded '{clean_name}' ({len(self.pgn_games)} games — '{first_game['title']}')."
             return True, f"Loaded '{first_game['title']}' from '{clean_name}'."
 
+    def move_collection(self, from_side, name, to_side):
+        from_side = (from_side or "").strip().lower()
+        to_side = (to_side or "").strip().lower()
+        name = " ".join((name or "").strip().split())
+        if from_side not in COLLECTION_SIDES or to_side not in COLLECTION_SIDES or from_side == to_side or not name:
+            return False, "Choose a collection and a different side to move it to."
+        with self.lock:
+            store = self._load_repertoire_store_unlocked()
+            entry = store.get(from_side, {}).get(name)
+            if entry is None:
+                return False, "Collection not found."
+            if name in store[to_side]:
+                return False, f"A {to_side.title()} collection named '{name}' already exists. Rename one first."
+            entry = dict(entry)
+            entry["side"] = to_side
+            del store[from_side][name]
+            store[to_side][name] = entry
+            self._save_repertoire_store_unlocked(store)
+            if self.active_repertoire and self.active_repertoire.get("side") == from_side and self.active_repertoire.get("name") == name:
+                self.active_repertoire = {"side": to_side, "name": name}
+            self._bump_unlocked()
+            return True, f"Moved '{name}' to {to_side.title()}."
+
     def delete_repertoire(self, side, name):
         clean_side = (side or "").strip().lower()
         clean_name = (name or "").strip()
-        if clean_side not in ("white", "black") or not clean_name:
+        if clean_side not in COLLECTION_SIDES or not clean_name:
             return False, "Invalid collection selection."
 
         with self.lock:
@@ -1356,7 +1422,7 @@ class ChessBoardSession:
             if active and isinstance(active, dict):
                 side = (active.get("side") or "").strip().lower()
                 name = (active.get("name") or "").strip()
-                if side in ("white", "black") and name:
+                if side in COLLECTION_SIDES and name:
                     store = self._load_repertoire_store_unlocked()
                     entry = store.get(side, {}).get(name)
                     if entry:
@@ -2045,6 +2111,7 @@ class ChessBoardSession:
                     "result": g["result"],
                     "has_fen": g["has_fen"],
                     "move_count": g["move_count"],
+                    "flipped": g.get("flipped"),
                 }
                 for g in self.pgn_games
             ]

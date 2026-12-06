@@ -6,11 +6,35 @@ import html
 import os
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 
 import db
 import mailer
+import review
 
-MIN_GAP = 20 * 3600  # never email the same person twice within 20 hours
+MIN_GAP = 3 * 3600  # never email the same person twice within 3 hours (also max one email per local day)
+
+
+def local_now(prefs, now):
+    """The person's local time. Uses their time zone name, or the saved UTC offset if the name is unknown."""
+    utc = datetime.fromtimestamp(now, timezone.utc)
+    try:
+        from zoneinfo import ZoneInfo
+        return utc.astimezone(ZoneInfo(prefs["tz"]))
+    except Exception:
+        return utc + timedelta(minutes=prefs["tz_offset"])
+
+
+def wants_email_now(prefs, last_sent_ts, now):
+    """True when it is (or is past) their chosen hour on one of their chosen days, and they have not been emailed yet today."""
+    loc = local_now(prefs, now)
+    if str(loc.weekday()) not in prefs["send_days"] or loc.hour < prefs["send_hour"]:
+        return False
+    if last_sent_ts:
+        last = local_now(prefs, last_sent_ts)
+        if last.date() == loc.date():
+            return False
+    return True
 
 
 def main():
@@ -25,13 +49,21 @@ def main():
     now = int(time.time())
     sent = failed = 0
     for c in db.reminder_candidates(now, MIN_GAP):
-        n = c["due"]
-        lines = f"{n} line{'s' if n != 1 else ''}"
+        prefs = db.get_prefs(c["username"])
+        if not wants_email_now(prefs, c.get("last_sent_ts", 0), now):
+            continue
+        _all, lines_due = review.active_lines(c["username"], now)
+        if not lines_due:
+            continue
+        n = len(lines_due)
+        lines = f"{n} game{'s' if n != 1 else ''}"
         review_url = f"{base}/review"
         unsub = f"{base}/review/unsubscribe?u={c['username']}&t={c['token']}"
-        text = (f"Hi {c['username']},\n\nYou have {lines} due for review today.\n"
+        names = [l.get("gtitle") or l["title"] for l in lines_due[:5]]
+        listing = "".join(f"<li>{html.escape(t)}</li>" for t in names)
+        text = (f"Hi {c['username']},\n\nYou have {lines} due for review today:\n- " + "\n- ".join(names) + "\n"
                 f"Review now: {review_url}\n\nStop these emails: {unsub}\n")
-        page = (f"<p>Hi {html.escape(c['username'])},</p><p>You have <b>{lines}</b> due for review today.</p>"
+        page = (f"<p>Hi {html.escape(c['username'])},</p><p>You have <b>{lines}</b> due for review today:</p><ul>{listing}</ul>"
                 f"<p><a href='{review_url}'>Review now</a></p>"
                 f"<p style='color:#888;font-size:12px'><a href='{unsub}'>Stop these emails</a></p>")
         ok, err = mailer.send_email(c["email"], f"{lines} due for review", page, text)

@@ -504,6 +504,7 @@ def set_position():
 def save_game_changes():
     data = _req_data()
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
+    session.board_flipped = bool(data.get("flipped"))
     ok, msg = session.save_changes_to_open_game(game_title=data.get("game_title", ""))
     return jsonify(_base_payload(session, room_id, status="game_saved" if ok else "game_save_error", message=msg))
 
@@ -661,7 +662,19 @@ def add_to_collection():
     side = data.get("side")
     name = data.get("name")
     game_title = data.get("game_title")
-    ok, msg = session.add_current_game_to_collection(side=side, name=name, game_title=game_title)
+    standalone = bool(data.get("standalone"))
+    session.board_flipped = bool(data.get("flipped"))
+    ok, msg = session.add_current_game_to_collection(side=side, name=name, game_title=game_title, standalone=standalone)
+    return jsonify(_base_payload(session, room_id, status="col_added" if ok else "col_error", message=msg))
+
+
+@app.route("/create_collection", methods=["POST"])
+@require_auth_api
+def create_collection():
+    data = _req_data()
+    session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
+    session.board_flipped = bool(data.get("flipped"))
+    ok, msg = session.create_collection(data.get("side"), data.get("name"), data.get("game_title") or "")
     return jsonify(_base_payload(session, room_id, status="col_added" if ok else "col_error", message=msg))
 
 
@@ -672,6 +685,7 @@ def save_entire_collection():
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
     side = data.get("side")
     name = data.get("name")
+    session.board_flipped = bool(data.get("flipped"))
     ok, msg = session.save_entire_pgn_collection(side=side, name=name)
     return jsonify(_base_payload(session, room_id, status="col_bulk_saved" if ok else "col_error", message=msg))
 
@@ -692,6 +706,15 @@ def load_repertoire():
     session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
     ok, msg = session.load_repertoire(data.get("side", "white"), data.get("name", ""))
     return jsonify(_base_payload(session, room_id, status="rep_loaded" if ok else "rep_error", message=msg))
+
+
+@app.route("/move_collection", methods=["POST"])
+@require_auth_api
+def move_collection():
+    data = _req_data()
+    session, room_id = get_session(data.get("room") or request.args.get("room", "main"))
+    ok, msg = session.move_collection(data.get("from_side", ""), data.get("name", ""), data.get("to_side", ""))
+    return jsonify(_base_payload(session, room_id, status="rep_moved" if ok else "rep_error", message=msg))
 
 
 @app.route("/delete_repertoire", methods=["POST"])
@@ -2992,12 +3015,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       <div class="card">
         <div class="header-bar">
-          <strong>Repertoires</strong>
+          <strong>Collections</strong>
           <span id="activeRepLabel" class="badge">Nothing selected</span>
         </div>
+        <input type="hidden" id="repNameInput" value="" />
         <div class="form-row">
-          <input type="text" id="repNameInput" placeholder="Collection name (e.g. Collection 1)" />
-          <button type="button" id="addToCollectionBtn" class="primary">Add to Collection / Save Line</button>
+          <button type="button" id="addToCollectionBtn" class="primary" style="flex:1;">Save Game / Line</button>
+          <button type="button" id="createCollectionBtn" class="primary" style="flex:1;">Create Collection</button>
         </div>
         <div class="btn-row">
           <button type="button" class="mini" id="freeEditToggleBtn" title="Allow off-line moves/branches or enforce strict repertoire moves">Mode: Strict Line</button>
@@ -3005,15 +3029,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
         <div class="rep-sections">
           <div class="rep-col">
+            <button type="button" class="rep-toggle" id="toggleGeneralRep">
+              <span id="generalRepTitle">&#9656; General Collections</span>
+              <span id="generalRepCount" class="badge">0</span>
+            </button>
+            <div class="rep-body collapsed" id="generalRepList"></div>
+          </div>
+          <div class="rep-col">
             <button type="button" class="rep-toggle" id="toggleWhiteRep">
-              <span id="whiteRepTitle">&#9656; White Repertoires</span>
+              <span id="whiteRepTitle">&#9656; White Collections</span>
               <span id="whiteRepCount" class="badge">0</span>
             </button>
             <div class="rep-body collapsed" id="whiteRepList"></div>
           </div>
           <div class="rep-col">
             <button type="button" class="rep-toggle" id="toggleBlackRep">
-              <span id="blackRepTitle">&#9656; Black Repertoires</span>
+              <span id="blackRepTitle">&#9656; Black Collections</span>
               <span id="blackRepCount" class="badge">0</span>
             </button>
             <div class="rep-body collapsed" id="blackRepList"></div>
@@ -3038,6 +3069,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
           <div class="btn-row" style="margin-top:6px;">
             <button type="button" class="mini primary" id="saveEntireCollectionBtn" style="width:100%;" title="Save all imported games in this PGN into a permanent White or Black collection">Save Entire Collection</button>
+            <button type="button" class="mini primary" id="saveImportedGameBtn" style="width:100%;display:none;" title="Save this imported game">Save Game</button>
           </div>
         </div>
         <div class="pgn-clickable-wrap" id="pgnClickableMoves"></div>
@@ -3091,17 +3123,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- Add to Collection / Save Line Modal -->
+  <!-- Save Game / Line Modal -->
   <div class="col-modal-backdrop" id="collectionModal" onclick="closeCollectionModal()">
     <div class="col-modal-card" onclick="event.stopPropagation()">
       <button type="button" class="modal-close-x" id="closeColModalXBtn" title="Close">&times;</button>
 
       <div id="colStepSide">
-        <div class="col-modal-title">Add to Collection / Save Line</div>
-        <div class="col-modal-sub">Is this game or line for <strong>White</strong> or <strong>Black</strong>?</div>
+        <div class="col-modal-title">Save Game / Line</div>
+        <div class="col-modal-sub">Is this game or line for <strong>White</strong>, <strong>Black</strong> or <strong>General</strong>?</div>
         <div class="col-side-grid">
           <button type="button" class="primary col-side-btn" id="colPickWhiteBtn">White</button>
           <button type="button" class="primary col-side-btn" id="colPickBlackBtn">Black</button>
+          <button type="button" class="primary col-side-btn" id="colPickGeneralBtn" style="grid-column:1 / -1;">General (no side)</button>
         </div>
       </div>
 
@@ -3112,14 +3145,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
         <div class="col-modal-sub" id="colChosenSideHint">Choose an existing collection or create a new one, and give this game a title.</div>
 
-        <div class="col-field-block">
+        <div class="col-field-block" id="colExistingBlock">
           <label class="col-field-label" for="colExistingSelect">Select Existing Collection</label>
           <select id="colExistingSelect"></select>
         </div>
 
-        <div class="col-divider">or create new collection</div>
+        <div class="col-divider" id="colDividerEl">or create new collection</div>
 
-        <div class="col-field-block">
+        <div class="col-field-block" id="colNewNameBlock">
           <label class="col-field-label" for="colNewNameInput">New Collection Name</label>
           <input type="text" id="colNewNameInput" placeholder="e.g. Collection 1" />
         </div>
@@ -3204,6 +3237,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let previewBoardOverride = null;
     let revertingInvalidMove = false;
     let autoRepertoireResponse = false;
+    let generalOpen = false;
     let whiteOpen = false;
     let blackOpen = false;
     let editingNote = false;
@@ -3969,7 +4003,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           showToastMessage("Import a PGN collection first");
           return;
         }
-      } else {
+      } else if (mode !== "create") {
         const hasMoves = Array.isArray(state.move_tree) && state.move_tree.length > 0;
         const hasCustomFen = Boolean(state.has_fen);
         if (!hasMoves && !hasCustomFen) {
@@ -3988,15 +4022,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (titleEl && subEl) {
         if (mode === "bulk") {
           titleEl.textContent = `Save Entire Collection (${games.length} Games)`;
-          subEl.innerHTML = `Save all <strong>${games.length}</strong> imported games to <strong>White</strong> or <strong>Black</strong>?`;
+          subEl.innerHTML = `Save all <strong>${games.length}</strong> imported games to <strong>White</strong>, <strong>Black</strong> or <strong>General</strong>?`;
+        } else if (mode === "create") {
+          titleEl.textContent = "Create Collection";
+          subEl.innerHTML = "Create a new <strong>General</strong>, <strong>White</strong> or <strong>Black</strong> collection?";
         } else {
-          titleEl.textContent = "Add to Collection / Save Line";
-          subEl.innerHTML = "Is this game or line for <strong>White</strong> or <strong>Black</strong>?";
+          titleEl.textContent = "Save Game / Line";
+          subEl.innerHTML = "Save this game or line into a <strong>General</strong>, <strong>White</strong> or <strong>Black</strong> collection?";
         }
       }
 
-      const typedName = document.getElementById("repNameInput").value.trim();
-      document.getElementById("colNewNameInput").value = typedName;
+      document.getElementById("colNewNameInput").value = "";
       document.getElementById("colGameTitleInput").value = "";
 
       document.getElementById("collectionModal").classList.add("open");
@@ -4004,6 +4040,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function closeCollectionModal() {
+      window.prefillGameTitle = "";
       colModalSide = null;
       colModalMode = "single";
       document.getElementById("collectionModal").classList.remove("open");
@@ -4012,65 +4049,82 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function showCollectionStepForSide(side) {
       colModalSide = side;
-      const sideLabel = side === "black" ? "Black" : "White";
-      const gamesCount = Array.isArray(state.pgn_games) ? state.pgn_games : 0;
+      const sideLabel = side === "black" ? "Black" : (side === "general" ? "General" : "White");
+      const gamesCount = Array.isArray(state.pgn_games) ? state.pgn_games.length : 0;
       const isBulk = colModalMode === "bulk";
+      const isCreate = colModalMode === "create";
+      const showExisting = !isCreate;
+      const showNewName = isBulk || isCreate;
+      document.getElementById("colExistingBlock").style.display = showExisting ? "block" : "none";
+      document.getElementById("colDividerEl").style.display = isBulk ? "block" : "none";
+      document.getElementById("colNewNameBlock").style.display = showNewName ? "block" : "none";
 
       document.getElementById("colStepSide").style.display = "none";
       document.getElementById("colStepCollection").style.display = "block";
       document.getElementById("colChosenSideTitle").textContent = isBulk
         ? `Save ${gamesCount} Games to ${sideLabel}`
-        : `${sideLabel} Collection`;
+        : (isCreate ? `New ${sideLabel} Collection` : `${sideLabel} Collection`);
       document.getElementById("colChosenSideHint").textContent = isBulk
         ? `Pick an existing ${sideLabel} collection to append all ${gamesCount} games into, or enter a new collection name.`
-        : `Pick an existing ${sideLabel} collection or type a new collection name, and enter a title for this game.`;
+        : (isCreate
+          ? `Name the new ${sideLabel} collection, then give this game or line a title. It becomes the first game in the collection.`
+          : `Save as an individual game in ${sideLabel}, or pick a collection to add it to. Then give this game or line a name.`);
 
+      const boardHasGame = (Array.isArray(state.move_tree) && state.move_tree.length > 0) || Boolean(state.has_fen);
       const gameTitleBlock = document.getElementById("colGameTitleBlock");
       if (gameTitleBlock) {
-        gameTitleBlock.style.display = isBulk ? "none" : "block";
+        gameTitleBlock.style.display = (isBulk || (isCreate && !boardHasGame)) ? "none" : "block";
+      }
+      if (isCreate && !boardHasGame) {
+        document.getElementById("colChosenSideHint").textContent =
+          `The board is empty, so this creates an empty ${sideLabel} collection. You can add games to it later with Save Game / Line.`;
       }
 
       const confirmBtn = document.getElementById("colConfirmSaveBtn");
       if (confirmBtn) {
-        confirmBtn.textContent = isBulk ? `Save All ${gamesCount} Games` : "Save to Collection";
+        confirmBtn.textContent = isBulk ? `Save All ${gamesCount} Games` : (isCreate ? "Create & Save" : "Save");
       }
 
       const selectEl = document.getElementById("colExistingSelect");
-      const list = ((state.repertoires && state.repertoires[side]) || []);
+      const list = ((state.repertoires && state.repertoires[side]) || []).filter(it => it.kind !== "game");
       selectEl.innerHTML = "";
+      selectEl.disabled = false;
+      const activeName = state.active_repertoire && state.active_repertoire.side === side
+        ? state.active_repertoire.name
+        : "";
 
-      if (!list.length) {
-        const opt = document.createElement("option");
-        opt.value = "";
-        opt.textContent = `No ${sideLabel} collections yet — type a new name below`;
-        selectEl.appendChild(opt);
-        selectEl.disabled = true;
+      if (!isBulk) {
+        const soloOpt = document.createElement("option");
+        soloOpt.value = "__game__";
+        soloOpt.textContent = "Individual game (not in a collection)";
+        selectEl.appendChild(soloOpt);
       } else {
-        selectEl.disabled = false;
         const placeholderOpt = document.createElement("option");
         placeholderOpt.value = "";
-        placeholderOpt.textContent = `-- Select ${sideLabel} collection --`;
+        placeholderOpt.textContent = list.length ? `-- Select ${sideLabel} collection --` : `No ${sideLabel} collections yet — type a new name below`;
         selectEl.appendChild(placeholderOpt);
-
-        const activeName = state.active_repertoire && state.active_repertoire.side === side
-          ? state.active_repertoire.name
-          : "";
-
-        list.forEach(item => {
-          const opt = document.createElement("option");
-          opt.value = item.name;
-          const gCount = item.game_count || 1;
-          opt.textContent = `${item.name} (${gCount} game${gCount === 1 ? "" : "s"})`;
-          if (item.name === activeName) {
-            opt.selected = true;
-          }
-          selectEl.appendChild(opt);
-        });
+      }
+      list.forEach(item => {
+        const opt = document.createElement("option");
+        opt.value = item.name;
+        const gCount = item.game_count || 1;
+        opt.textContent = `Collection: ${item.name} (${gCount} game${gCount === 1 ? "" : "s"})`;
+        selectEl.appendChild(opt);
+      });
+      if (!isBulk) {
+        selectEl.value = (activeName && list.some(it => it.name === activeName)) ? activeName : "__game__";
       }
 
       if (isBulk) {
+        const nameBox = document.getElementById("colNewNameInput");
+        if (!nameBox.value.trim() && window.lastImportedName) nameBox.value = window.lastImportedName;
+        nameBox.focus();
+      } else if (isCreate) {
         document.getElementById("colNewNameInput").focus();
       } else {
+        if (window.prefillGameTitle) {
+          document.getElementById("colGameTitleInput").value = window.prefillGameTitle;
+        }
         document.getElementById("colGameTitleInput").focus();
       }
     }
@@ -5767,7 +5821,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const res = await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(Object.assign({ room: roomName() }, body))
+          body: JSON.stringify(Object.assign({ room: roomName(), flipped: Boolean(flipped) }, body))
         });
         if (res.status === 401) {
           await handleLogout();
@@ -5775,6 +5829,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         const data = await res.json();
         state = data;
+        if ((url === "/load_repertoire" || url === "/select_pgn_game") && data.status !== "error" && Array.isArray(data.pgn_games)) {
+          const gi = typeof data.current_game_index === "number" ? data.current_game_index : 0;
+          const og = data.pgn_games[gi];
+          if (og) {
+            if (typeof og.flipped === "boolean") {
+              flipped = og.flipped;
+            } else if (data.active_repertoire && data.active_repertoire.side === "black") {
+              flipped = true;
+            } else if (data.active_repertoire && data.active_repertoire.side === "white") {
+              flipped = false;
+            }
+          }
+        }
         if (typeof state.pgn === "string") {
           lastExportedPgn = state.pgn;
         }
@@ -6275,17 +6342,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const countEl = document.getElementById(countId);
       const titleEl = document.getElementById(titleId);
       const items = (state.repertoires && state.repertoires[side]) || [];
-      const sideLabel = side === "white" ? "White" : "Black";
+      const sideLabel = side === "white" ? "White" : (side === "general" ? "General" : "Black");
 
       countEl.textContent = String(items.length);
-      titleEl.innerHTML = `${isOpen ? "&#9662;" : "&#9656;"} ${sideLabel} Repertoires`;
+      titleEl.innerHTML = `${isOpen ? "&#9662;" : "&#9656;"} ${sideLabel} Collections`;
       listEl.classList.toggle("collapsed", !isOpen);
       listEl.innerHTML = "";
 
       if (!items.length) {
         const empty = document.createElement("div");
         empty.className = "badge";
-        empty.textContent = `No ${sideLabel.toLowerCase()} repertoires saved yet.`;
+        empty.textContent = `Nothing saved in ${sideLabel.toLowerCase()} yet.`;
         listEl.appendChild(empty);
         return;
       }
@@ -6296,8 +6363,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         const nameSpan = document.createElement("span");
         nameSpan.className = "rep-name";
-        const gCount = item.game_count || 1;
-        nameSpan.textContent = `${item.name} (${gCount} game${gCount === 1 ? "" : "s"})`;
+        const gCount = typeof item.game_count === "number" ? item.game_count : 1;
+        const isSoloGame = item.kind === "game";
+        nameSpan.textContent = isSoloGame ? `♟ ${item.name}` : `📁 ${item.name} (${gCount} game${gCount === 1 ? "" : "s"})`;
+        nameSpan.title = isSoloGame ? "Individual game" : "Collection";
         nameSpan.onclick = () => postAction("/load_repertoire", { side, name: item.name }, { bringTreeIntoView: true });
 
         const delBtn = document.createElement("button");
@@ -6307,8 +6376,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         delBtn.onclick = (e) => {
           e.stopPropagation();
           openConfirmModal(
-            "Delete Collection",
-            `Delete ${sideLabel} collection "${item.name}"?`,
+            isSoloGame ? "Delete Game" : "Delete Collection",
+            `Delete ${sideLabel} ${isSoloGame ? "game" : "collection"} "${item.name}"?`,
             "Delete",
             () => postAction("/delete_repertoire", { side, name: item.name }),
             "Cancel"
@@ -6316,6 +6385,29 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         };
 
         row.appendChild(nameSpan);
+        (side === "general" ? ["white", "black"] : ["general"]).forEach(target => {
+          const tName = target === "white" ? "White" : (target === "black" ? "Black" : "General");
+          const mv = document.createElement("button");
+          mv.type = "button";
+          mv.className = "mini";
+          mv.textContent = target === "white" ? "To W" : (target === "black" ? "To B" : "To G");
+          mv.title = target === "general"
+            ? "Move to General (it will no longer be included in reviews)"
+            : `Move to ${tName} (it will then appear in reviews)`;
+          mv.onclick = (e) => {
+            e.stopPropagation();
+            openConfirmModal(
+              "Move",
+              target === "general"
+                ? `Move "${item.name}" to General? It will no longer be included in your reviews.`
+                : `Move "${item.name}" to ${tName}? It will then be included in your reviews.`,
+              "Move",
+              () => postAction("/move_collection", { from_side: side, name: item.name, to_side: target }),
+              "Cancel"
+            );
+          };
+          row.appendChild(mv);
+        });
         row.appendChild(delBtn);
         listEl.appendChild(row);
       });
@@ -6335,6 +6427,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       } else {
         document.getElementById("activeRepLabel").textContent = "Nothing selected";
       }
+      renderRepertoireSide("general", "generalRepList", "generalRepCount", "generalRepTitle", generalOpen);
       renderRepertoireSide("white", "whiteRepList", "whiteRepCount", "whiteRepTitle", whiteOpen);
       renderRepertoireSide("black", "blackRepList", "blackRepCount", "blackRepTitle", blackOpen);
     }
@@ -6352,7 +6445,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const games = Array.isArray(state.pgn_games) ? state.pgn_games : [];
       const curGameIdx = typeof state.current_game_index === "number" ? state.current_game_index : 0;
 
-      if (games.length > 1) {
+      const navEl = bar.querySelector(".pgn-collection-nav");
+      const saveOneBtn = document.getElementById("saveImportedGameBtn");
+      const singleImported = games.length === 1 && !(state.active_repertoire && state.active_repertoire.name);
+      if (navEl) navEl.style.display = singleImported ? "none" : "";
+      if (counterEl) counterEl.style.display = singleImported ? "none" : "";
+      if (saveOneBtn) saveOneBtn.style.display = singleImported ? "block" : "none";
+
+      if (singleImported) {
+        bar.classList.add("visible");
+        if (headingEl) headingEl.textContent = "Imported Game";
+        if (saveBulkBtn) saveBulkBtn.style.display = "none";
+      } else if (games.length > 1) {
         bar.classList.add("visible");
         if (headingEl) {
           headingEl.textContent = (state.active_repertoire && state.active_repertoire.name)
@@ -7047,8 +7151,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       openCollectionModal("single");
     };
 
+    document.getElementById("createCollectionBtn").onclick = () => {
+      openCollectionModal("create");
+    };
+
     document.getElementById("saveEntireCollectionBtn").onclick = () => {
       openCollectionModal("bulk");
+    };
+
+    document.getElementById("saveImportedGameBtn").onclick = () => {
+      const g = (Array.isArray(state.pgn_games) && state.pgn_games[0]) || {};
+      window.prefillGameTitle = String(g.title || g.label || window.lastImportedName || "").trim();
+      openCollectionModal("single");
     };
 
     document.getElementById("closeColModalXBtn").onclick = () => closeCollectionModal();
@@ -7056,6 +7170,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     document.getElementById("colPickWhiteBtn").onclick = () => showCollectionStepForSide("white");
     document.getElementById("colPickBlackBtn").onclick = () => showCollectionStepForSide("black");
+    document.getElementById("colPickGeneralBtn").onclick = () => showCollectionStepForSide("general");
 
     document.getElementById("colBackToSideBtn").onclick = () => {
       colModalSide = null;
@@ -7076,11 +7191,25 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const existingVal = document.getElementById("colExistingSelect").value.trim();
       const newNameVal = document.getElementById("colNewNameInput").value.trim();
       const gameTitleVal = document.getElementById("colGameTitleInput").value.trim();
-      const finalColName = newNameVal || existingVal;
+      const isCreate = colModalMode === "create";
+      const isSolo = !isBulk && !isCreate && existingVal === "__game__";
+      const finalColName = isSolo ? gameTitleVal : (isBulk ? (newNameVal || existingVal) : (isCreate ? newNameVal : existingVal));
 
       if (!finalColName) {
-        showToastMessage("Choose or enter a collection name");
+        showToastMessage(isCreate ? "Enter a name for the new collection" : (isBulk ? "Choose or enter a collection name" : "Choose a collection to save into"));
         return;
+      }
+      const boardHasGame = (Array.isArray(state.move_tree) && state.move_tree.length > 0) || Boolean(state.has_fen);
+      if (!isBulk && !(isCreate && !boardHasGame) && !gameTitleVal) {
+        showToastMessage("Enter a name for this game or line");
+        return;
+      }
+      if (isCreate) {
+        const existingList = (state.repertoires && state.repertoires[chosenSide]) || [];
+        if (existingList.some(it => (it.name || "").toLowerCase() === finalColName.toLowerCase())) {
+          showToastMessage("A collection with that name already exists. Use Save Game / Line to add to it.");
+          return;
+        }
       }
 
       document.getElementById("repNameInput").value = finalColName;
@@ -7088,15 +7217,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       if (isBulk) {
         await postAction("/save_entire_collection", { side: chosenSide, name: finalColName }, { bringTreeIntoView: true });
+      } else if (isCreate) {
+        await postAction("/create_collection", { side: chosenSide, name: finalColName, game_title: gameTitleVal }, { bringTreeIntoView: true });
       } else {
         await postAction(
           "/add_to_collection",
-          { side: chosenSide, name: finalColName, game_title: gameTitleVal },
+          { side: chosenSide, name: finalColName, game_title: gameTitleVal, standalone: isSolo },
           { bringTreeIntoView: true }
         );
       }
     };
 
+    document.getElementById("toggleGeneralRep").onclick = () => { generalOpen = !generalOpen; renderRepertoires(); };
     document.getElementById("toggleWhiteRep").onclick = () => { whiteOpen = !whiteOpen; renderRepertoires(); };
     document.getElementById("toggleBlackRep").onclick = () => { blackOpen = !blackOpen; renderRepertoires(); };
 
@@ -7202,6 +7334,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!file) return;
       const text = await file.text();
       if (!text.trim()) return;
+      window.lastImportedName = file.name.replace(/\.(pgn|txt)$/i, "").replace(/[_]+/g, " ").trim();
       await postAction("/import_pgn", { pgn: text }, { bringTreeIntoView: true });
     };
 
@@ -7268,7 +7401,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   function refresh(){
     fetch("/review/summary").then(function(r){return r.ok?r.json():null}).then(function(s){
       if(!s||!s.total){b.style.display="none";return}
-      b.textContent="Review \u00b7 "+s.due+" due";b.style.display="block";
+      b.textContent="Review \u00b7 "+s.due+(s.due==1?" line":" lines")+" due";b.style.display="block";
     }).catch(function(){b.style.display="none"});
   }
   var origFetch=window.fetch;
@@ -7276,7 +7409,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     var p=origFetch.apply(this,arguments);
     try{
       var u=String(arguments[0]&&arguments[0].url||arguments[0]);
-      if(/\/(login|register|logout|save_repertoire|save_entire_collection|add_to_collection|delete_repertoire|import_pgn)/.test(u)&&u.indexOf("/review")<0){
+      if(/\/(login|register|logout|save_repertoire|save_entire_collection|add_to_collection|delete_repertoire|move_collection|import_pgn)/.test(u)&&u.indexOf("/review")<0){
         p.then(function(){setTimeout(refresh,400)},function(){});
       }
     }catch(e){}
