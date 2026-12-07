@@ -748,8 +748,8 @@ let ovlHidden=false;
 function navLock(){return $("endbtns").style.display=="block"&&!ovlHidden}   // end box showing: browsing is off until Review mistakes
 function updateOvl(){const any=$("endbtns").style.display=="block"||$("nextLine").style.display!="none";
  $("ovl").style.display=(any&&atLive()&&!ovlHidden)?"flex":"none"}
-function updateBtns(){updateOvl();const b=$("bPause");b.innerHTML=replaying?"&#10074;&#10074;":"&#9654;";
- const idle=atLive()&&!replaying;b.style.opacity=idle?".35":"1";
+function updateBtns(){updateOvl();const b=$("bPause"),am=autoMode();b.innerHTML=am?(apaused?"&#9654;":"&#10074;&#10074;"):(replaying?"&#10074;&#10074;":"&#9654;");
+ const idle=atLive()&&!replaying&&!am;b.style.opacity=idle?".35":"1";
  const e=$("bEnd");e.style.boxShadow=pendingCont?"0 0 0 3px #f6c90e":"none";
  ["bStart","bPrev","bPause","bNext","bEnd"].forEach(id=>{$(id).disabled=navLock()});
  const menu=ovlHidden&&$("endbtns").style.display=="block";
@@ -763,6 +763,7 @@ function startReplay(){if(replaying||atLive())return;replaying=true;updateBtns()
 async function waitLive(my){while(my==token&&!atLive())await sleep(150);return my==token}
 function endClick(){
  if(navLock())return;
+ if(autoPending){skipAll=true;if(!atLive())nav(snaps.length-1);updateBtns();return}
  if(ovlHidden&&$("endbtns").style.display=="block"){ovlHidden=false;nav(snaps.length-1);return}
  if(pendingCont){if(!atLive())nav(snaps.length-1);pendingCont=false;speakNext=true;updateBtns();const p=L.plies[i],my=token;applyUci(p.u);sans.push(p.s);i++;refresh();step(my)}
  else nav(snaps.length-1)}
@@ -815,7 +816,7 @@ async function startGame(id){const r=await post("/review/game",{line_id:id});if(
  queue=r.lines.slice();sTotal=queue.length;sFirst=queue[0];session=true;sBad=0;sOk=0;asked=new Set();gTitle=r.title;playNext()}
 function playNext(){const id=queue.shift();startLine(id,0,true)}
 async function startLine(id,from,inSession){from=from||0;if(!inSession){session=false;queue=[];asked=new Set()}
- const my=++token;sayStop();speakNext=false;L=await post("/review/line",{line_id:id});
+ const my=++token;sayStop();speakNext=false;autoPending=false;apaused=false;skipAll=false;stepOnce=0;L=await post("/review/line",{line_id:id});
  if(L.status!="ok")return;L.force=!!L.force||from>0;show("play");
  $("ptitle").textContent=session?(gTitle+" \u2022 line "+(sTotal-queue.length)+" of "+sTotal+(L.force?" \u2022 full replay":"")):(L.title+(L.force&&from==0?" \u2022 full replay":""));
  $("endbtns").style.display="none";$("nextLine").style.display="none";$("ovtxt").style.display="none";ovlHidden=false;pendingCont=false;resetReplay();
@@ -825,13 +826,20 @@ async function startLine(id,from,inSession){from=from||0;if(!inSession){session=
  $("msg").textContent="";
  for(let k=0;k<from&&k<L.plies.length;k++){applyUci(L.plies[k].u);sans.push(L.plies[k].s);i++}
  refresh();step(my)}
+let autoPending=false,apaused=false,skipAll=false,stepOnce=0;
+const autoMode=()=>autoPending&&atLive();
+function autoOff(){autoPending=false;apaused=false;skipAll=false;stepOnce=0;updateBtns()}
 async function step(my){
  while(my==token){
-  if(i>=L.plies.length){speakNext=false;return finish()}
+  if(i>=L.plies.length){speakNext=false;autoOff();return finish()}
   const p=L.plies[i];
-  if(p.c&&(p.d||L.force)&&!asked.has(p.c)){speakNext=false;locked=false;$("msg").textContent="Your move";refresh();return}
-  locked=true;await sleep(1000);if(my!=token)return;
+  if(p.c&&(p.d||L.force)&&!asked.has(p.c)){speakNext=false;autoOff();locked=false;$("msg").textContent="Your move";refresh();return}
+  locked=true;if(!autoPending){autoPending=true;updateBtns()}
+  let waited=0;
+  while(my==token&&!skipAll&&stepOnce<=0&&!(waited>=1000&&!apaused)){await sleep(50);if(!apaused&&atLive())waited+=50}
+  if(my!=token)return;
   if(!await waitLive(my))return;
+  if(stepOnce>0)stepOnce--;
   applyUci(p.u);sans.push(p.s);i++;$("msg").textContent=p.c?"(known)":"";refresh();if(speakNext){speakNext=false;say(wordsOf(p.s))}}}
 async function click(sq){if(locked||!L||!atLive())return;const p=L.plies[i];
  if(!sel){if(mine(pos[sq])){sel=sq;refresh()}return}
@@ -906,10 +914,10 @@ function runCmd(c){if(navLock()&&["start","prev","next","end","play","pause","co
  if(c=="prev"){nav(view-1);return true}
  if(c=="next"){if($("nextLine").style.display!="none"){$("nextLine").click();return true}
   if($("endbtns").style.display=="block"&&$("again").style.display!="none"){$("again").click();return true}
-  if(pendingCont){endClick();return true}nav(view+1);return true}
- if(c=="end"){if(pendingCont)endClick();else nav(snaps.length-1);return true}
- if(c=="play"){if(!atLive())startReplay();return true}
- if(c=="pause"){stopReplay();return true}
+  if(pendingCont){endClick();return true}$("bNext").click();return true}
+ if(c=="end"){endClick();return true}
+ if(c=="play"){if(autoMode()){apaused=false;updateBtns()}else if(!atLive())startReplay();return true}
+ if(c=="pause"){if(autoMode()){apaused=true;updateBtns()}else stopReplay();return true}
  return false}
 async function voiceHeard(alts){
  if($("play").style.display=="none")return;
@@ -933,8 +941,8 @@ function micStart(){if(!SR){$("heard").innerHTML='<span class="err">Voice input 
  try{rec.start()}catch(e){}}
 function micStop(){micOn=false;try{rec&&rec.stop()}catch(e){}rec=null}
 $("mic").onclick=()=>{if(micOn){micStop();micBtn();heard("");return}micOn=true;micBtn();micStart();if(micOn)$("heard").innerHTML='<span class="muted">Listening — say a move like &ldquo;knight f3&rdquo;, or a command like &ldquo;next&rdquo;.</span>'};micBtn();
-$("bStart").onclick=()=>{if(!navLock())nav(0)};$("bPrev").onclick=()=>{if(!navLock())nav(view-1)};$("bNext").onclick=()=>{if(!navLock())nav(view+1)};
-$("bEnd").onclick=endClick;$("bPause").onclick=()=>{if(navLock())return;if(replaying)stopReplay();else startReplay()};
+$("bStart").onclick=()=>{if(!navLock())nav(0)};$("bPrev").onclick=()=>{if(!navLock())nav(view-1)};$("bNext").onclick=()=>{if(navLock())return;if(autoMode()){apaused=true;stepOnce++;updateBtns();return}nav(view+1)};
+$("bEnd").onclick=endClick;$("bPause").onclick=()=>{if(navLock())return;if(autoMode()){apaused=!apaused;updateBtns();return}if(replaying)stopReplay();else startReplay()};
 $("nextLine").onclick=()=>{$("nextLine").style.display="none";updateBtns();playNext()};
 
 const DN=["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
