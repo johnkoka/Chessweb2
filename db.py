@@ -165,6 +165,7 @@ def init_db():
         for stmt in (
             "ALTER TABLE review_games ADD COLUMN failed INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE review_games ADD COLUMN fail_days INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE review_games ADD COLUMN streak INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE review_prefs ADD COLUMN send_hour INTEGER NOT NULL DEFAULT 8",
             "ALTER TABLE review_prefs ADD COLUMN send_days TEXT NOT NULL DEFAULT '0123456'",
             "ALTER TABLE review_prefs ADD COLUMN tz TEXT NOT NULL DEFAULT 'Australia/Sydney'",
@@ -507,19 +508,20 @@ def review_get_line(username, line_id):
 
 def get_game_states(username):
     with _cursor() as cur:
-        cur.execute(_q("SELECT game_key, stage, last_turn, failed, fail_days FROM review_games WHERE username = %s"), (username,))
+        cur.execute(_q("SELECT game_key, stage, last_turn, failed, fail_days, streak FROM review_games WHERE username = %s"), (username,))
         return {r[0]: {"stage": int(r[1]), "last_turn": int(r[2]), "failed": int(r[3] or 0),
-                       "fail_days": int(r[4] or 1)} for r in cur.fetchall()}
+                       "fail_days": int(r[4] or 1), "streak": int(r[5] or 0)} for r in cur.fetchall()}
 
 
-def set_game_state(username, game_key, stage, last_turn, failed=0, fail_days=1):
+def set_game_state(username, game_key, stage, last_turn, failed=0, fail_days=1, streak=0):
     with _cursor() as cur:
         cur.execute(
-            _q("INSERT INTO review_games (username, game_key, stage, last_turn, failed, fail_days) "
-               "VALUES (%s, %s, %s, %s, %s, %s) "
+            _q("INSERT INTO review_games (username, game_key, stage, last_turn, failed, fail_days, streak) "
+               "VALUES (%s, %s, %s, %s, %s, %s, %s) "
                "ON CONFLICT (username, game_key) DO UPDATE SET stage = EXCLUDED.stage, "
-               "last_turn = EXCLUDED.last_turn, failed = EXCLUDED.failed, fail_days = EXCLUDED.fail_days"),
-            (username, game_key, int(stage), int(last_turn), int(failed), int(fail_days)))
+               "last_turn = EXCLUDED.last_turn, failed = EXCLUDED.failed, fail_days = EXCLUDED.fail_days, "
+               "streak = EXCLUDED.streak"),
+            (username, game_key, int(stage), int(last_turn), int(failed), int(fail_days), int(streak)))
 
 
 def get_prefs(username):
