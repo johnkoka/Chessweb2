@@ -166,6 +166,7 @@ def init_db():
             "ALTER TABLE review_games ADD COLUMN failed INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE review_games ADD COLUMN fail_days INTEGER NOT NULL DEFAULT 1",
             "ALTER TABLE review_games ADD COLUMN streak INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE review_games ADD COLUMN first_ts BIGINT NOT NULL DEFAULT 0",
             "ALTER TABLE review_prefs ADD COLUMN send_hour INTEGER NOT NULL DEFAULT 8",
             "ALTER TABLE review_prefs ADD COLUMN send_days TEXT NOT NULL DEFAULT '0123456'",
             "ALTER TABLE review_prefs ADD COLUMN tz TEXT NOT NULL DEFAULT 'Australia/Sydney'",
@@ -508,9 +509,40 @@ def review_get_line(username, line_id):
 
 def get_game_states(username):
     with _cursor() as cur:
-        cur.execute(_q("SELECT game_key, stage, last_turn, failed, fail_days, streak FROM review_games WHERE username = %s"), (username,))
+        cur.execute(_q("SELECT game_key, stage, last_turn, failed, fail_days, streak, first_ts FROM review_games WHERE username = %s"), (username,))
         return {r[0]: {"stage": int(r[1]), "last_turn": int(r[2]), "failed": int(r[3] or 0),
-                       "fail_days": int(r[4] or 1), "streak": int(r[5] or 0)} for r in cur.fetchall()}
+                       "fail_days": int(r[4] or 1), "streak": int(r[5] or 0), "first_ts": int(r[6] or 0)} for r in cur.fetchall()}
+
+
+def game_next_due(username, game_key, now_ts):
+    """Seconds until the earliest card of this game falls due (None if unknown)."""
+    with _cursor() as cur:
+        cur.execute(_q("SELECT card_id, due_ts FROM review_cards WHERE username = %s"), (username,))
+        due = {r[0]: int(r[1]) for r in cur.fetchall()}
+        cur.execute(_q("SELECT line_id, cards FROM review_lines WHERE username = %s"), (username,))
+        rows = cur.fetchall()
+    ids = []
+    for line_id, cards in rows:
+        meta = json.loads(cards)
+        if isinstance(meta, list):
+            meta = {"ids": meta, "g": line_id}
+        if (meta.get("g") or line_id) == game_key:
+            ids.extend(meta.get("ids") or [])
+    ts = [due[c] for c in ids if c in due]
+    return (min(ts) - now_ts) if ts else None
+
+
+def touch_game(username, game_key, now_ts):
+    """Remember when a game was first started (so only one new game is introduced per day)."""
+    with _cursor() as cur:
+        cur.execute(_q("SELECT first_ts FROM review_games WHERE username = %s AND game_key = %s"), (username, game_key))
+        row = cur.fetchone()
+        if row is None:
+            cur.execute(_q("INSERT INTO review_games (username, game_key, stage, last_turn, first_ts) VALUES (%s, %s, 0, 0, %s)"),
+                        (username, game_key, int(now_ts)))
+        elif not row[0]:
+            cur.execute(_q("UPDATE review_games SET first_ts = %s WHERE username = %s AND game_key = %s"),
+                        (int(now_ts), username, game_key))
 
 
 def set_game_state(username, game_key, stage, last_turn, failed=0, fail_days=1, streak=0):
