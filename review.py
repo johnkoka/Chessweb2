@@ -9,6 +9,7 @@ import html as _html
 import io
 import json
 import os
+import random
 import re
 import secrets
 import time
@@ -362,6 +363,7 @@ def register(app, current_user, require_auth_api):
         if not gst.get("last_turn") and not any(l["started"] for l in allv):
             db.touch_game(user, line["gkey"], now)  # a brand-new game: note the day it was introduced
         chosen = [l for l in allv if failed or l["due"]] or allv[:1]
+        random.shuffle(chosen)  # main line and side lines come up in a different order each time
         return jsonify({"status": "ok", "title": (allv[0]["gtitle"] if allv else line["title"]),
                         "failed": failed, "side": line["side"], "collection": line["collection"],
                         "lines": [l["line_id"] for l in chosen]})
@@ -520,6 +522,76 @@ const show=v=>{["home","play"].forEach(x=>$(x).style.display=x==v?"block":"none"
 let L=null,i=0,pos={},flip=false,sel=null,locked=true,last=[],sans=[],token=0,startFull=1,startWhite=true,over=false;
 let queue=[],session=false,sBad=0,sFirst="",sTotal=0,asked=new Set(),gTitle="";
 
+    // ---- drag and drop (touch and mouse); click-then-click still works ----
+function enableBoardDrag(boardEl, pieceSelector, canStart, onDrop) {
+  if (!boardEl) return;
+  boardEl.style.touchAction = "none";
+  boardEl.style.userSelect = "none";
+  boardEl.style.webkitUserSelect = "none";
+  let st = null, ghost = null, suppress = false;
+  const cleanup = () => {
+    if (ghost) { ghost.remove(); ghost = null; }
+    if (st && st.pieceEl) st.pieceEl.style.opacity = "";
+    if (st && st.drag) { try { boardEl.releasePointerCapture(st.id); } catch (e) {} }
+    st = null;
+  };
+  const moveGhost = (e) => {
+    if (!ghost) return;
+    ghost.style.left = (e.clientX - ghost.offsetWidth / 2) + "px";
+    ghost.style.top = (e.clientY - ghost.offsetHeight / 2) + "px";
+  };
+  boardEl.addEventListener("dragstart", (e) => e.preventDefault());
+  boardEl.addEventListener("click", (e) => {
+    if (suppress) { e.stopPropagation(); e.preventDefault(); suppress = false; }
+  }, true);
+  boardEl.addEventListener("pointerdown", (e) => {
+    if (st) cleanup();
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    const sqEl = e.target.closest && e.target.closest(".sq");
+    if (!sqEl || !boardEl.contains(sqEl)) return;
+    const pieceEl = sqEl.querySelector(pieceSelector);
+    const sq = sqEl.dataset.sq;
+    if (!pieceEl || !sq || !canStart(sq)) return;
+    st = { sq, sqEl, pieceEl, id: e.pointerId, x: e.clientX, y: e.clientY, drag: false };
+  });
+  boardEl.addEventListener("pointermove", (e) => {
+    if (!st || e.pointerId !== st.id) return;
+    if (!st.drag) {
+      if (Math.hypot(e.clientX - st.x, e.clientY - st.y) < 6) return;
+      st.drag = true;
+      const cs = getComputedStyle(st.pieceEl), r = st.sqEl.getBoundingClientRect();
+      ghost = document.createElement("div");
+      ghost.textContent = st.pieceEl.textContent;
+      Object.assign(ghost.style, {
+        position: "fixed", left: "0px", top: "0px", width: (r.width * 1.25) + "px", height: (r.height * 1.25) + "px",
+        display: "flex", alignItems: "center", justifyContent: "center", pointerEvents: "none", zIndex: "99999",
+        fontSize: (parseFloat(cs.fontSize) * 1.25) + "px", fontFamily: cs.fontFamily, fontWeight: cs.fontWeight,
+        color: cs.color, textShadow: cs.textShadow, lineHeight: "1", webkitTextStroke: cs.webkitTextStroke
+      });
+      document.body.appendChild(ghost);
+      st.pieceEl.style.opacity = "0.3";
+      try { boardEl.setPointerCapture(st.id); } catch (err) {}
+    }
+    e.preventDefault();
+    moveGhost(e);
+  });
+  boardEl.addEventListener("pointerup", (e) => {
+    if (!st || e.pointerId !== st.id) return;
+    if (!st.drag) { st = null; return; }
+    const from = st.sq;
+    if (ghost) ghost.style.display = "none";
+    const under = document.elementFromPoint(e.clientX, e.clientY);
+    const toEl = under && under.closest ? under.closest(".sq") : null;
+    const to = toEl && boardEl.contains(toEl) ? toEl.dataset.sq : null;
+    cleanup();
+    suppress = true;
+    setTimeout(() => { suppress = false; }, 80);
+    if (to && to !== from) onDrop(from, to);
+  });
+  boardEl.addEventListener("pointercancel", () => { cleanup(); });
+}
+
+enableBoardDrag($("board"),".pw,.pb",sq=>!locked&&!over&&!!L&&mine(pos[sq]),(from,to)=>{if(locked||over||!L)return;sel=from;click(to)});
 function parse(fen){const m={};fen.split(" ")[0].split("/").forEach((row,k)=>{let f=0;for(const ch of row){if(/\d/.test(ch))f+=+ch;else{m["abcdefgh"[f]+(8-k)]=ch;f++}}});return m}
 function applyUci(u){const f=u.slice(0,2),t=u.slice(2,4),p=pos[f];if(!p)return;
  if(p.toLowerCase()=="p"&&f[0]!=t[0]&&!pos[t])delete pos[t[0]+f[1]];
@@ -527,7 +599,7 @@ function applyUci(u){const f=u.slice(0,2),t=u.slice(2,4),p=pos[f];if(!p)return;
  delete pos[f];pos[t]=u.length>4?(p==p.toUpperCase()?u[4].toUpperCase():u[4].toLowerCase()):p;last=[f,t]}
 function draw(){const b=$("board");b.innerHTML="";
  for(let r=0;r<8;r++)for(let c=0;c<8;c++){const f=flip?7-c:c,rk=flip?r+1:8-r,sq="abcdefgh"[f]+rk;
-  const d=document.createElement("div");d.className="sq "+(((f+rk)%2)?"d":"l");
+  const d=document.createElement("div");d.className="sq "+(((f+rk)%2)?"d":"l");d.dataset.sq=sq;
   if(sq==sel)d.classList.add("sel");if(last.includes(sq))d.classList.add("last");
   if(c==0){const n=document.createElement("i");n.className="co r";n.textContent=rk;d.appendChild(n)}
   if(r==7){const n=document.createElement("i");n.className="co f";n.textContent="abcdefgh"[f];d.appendChild(n)}
@@ -541,11 +613,15 @@ const mine=p=>p&&((L.side=="white")==(p==p.toUpperCase()));
 const fmt=s=>s<3600?"less than an hour":(s<172800?Math.round(s/3600)+" hours":Math.round(s/86400)+" days");
 const esc=t=>String(t).replace(/&/g,"&amp;").replace(/</g,"&lt;");
 
-async function loadHome(){token++;show("home");const s=await get("/review/summary");const el=$("today");el.innerHTML="";
+let cdTimer=null;
+const clock=s=>{s=Math.max(0,Math.floor(s));const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return h+":"+String(m).padStart(2,"0")+":"+String(x).padStart(2,"0")};
+async function loadHome(){token++;show("home");if(cdTimer){clearInterval(cdTimer);cdTimer=null}const s=await get("/review/summary");const el=$("today");el.innerHTML="";
  $("hsum").textContent="";
  if(!s.total){el.innerHTML='<p class="muted">No games yet. Save a White or Black collection on the board first, then come back.</p>';return}
  const a=s.active;
- if(!a){el.innerHTML='<p class="muted">'+(s.resting?"You will be able to try again in ":"Nothing due right now. ")+(s.next_in?(s.resting?"":"Next game in ")+fmt(s.next_in)+".":"")+'</p>';return}
+ if(!a){el.innerHTML='<p class="muted">'+(s.resting?"You failed. You can try again in":"Nothing due right now. Next game in")+'</p>'+(s.next_in?'<div id="cd" style="font-size:2rem;font-weight:700;font-variant-numeric:tabular-nums"></div>':'');
+  if(s.next_in){const end=Date.now()+s.next_in*1000,tick=()=>{const left=(end-Date.now())/1000;if(left<=0){clearInterval(cdTimer);cdTimer=null;loadHome();return}$("cd").textContent=clock(left)};tick();cdTimer=setInterval(tick,1000)}
+  return}
  const c=document.createElement("div");c.style.cssText="background:var(--card);border:1px solid #888;border-radius:12px;padding:14px";
  c.innerHTML='<div class="muted" style="font-size:.85rem">'+esc(a.collection)+' ('+a.side+')</div><div style="font-size:1.15rem;font-weight:600;margin:4px 0">'+esc(a.game)+'</div><div class="muted" style="margin-bottom:10px">'+a.lines+(a.lines==1?" line":" lines")+(a.failed?" • full replay":"")+'</div>';
  const b=document.createElement("button");b.className="primary";b.style.width="100%";b.textContent=a.failed?"Try again":"Start";b.onclick=()=>startGame(a.line_id);c.appendChild(b);el.appendChild(c)}
@@ -564,7 +640,7 @@ async function step(my){
  while(my==token){
   if(i>=L.plies.length)return finish(my);
   const p=L.plies[i];
-  if(p.c&&(p.d||L.force)&&!asked.has(p.c)){locked=false;$("msg").textContent="Your move";refresh();return}
+  if(p.c){locked=false;$("msg").textContent="Your move";refresh();return}
   locked=true;await sleep(1000);if(my!=token)return;
   applyUci(p.u);sans.push(p.s);i++;$("msg").textContent="";refresh()}}
 async function click(sq){if(locked||over||!L)return;const p=L.plies[i];

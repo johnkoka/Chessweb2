@@ -6080,6 +6080,102 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       });
     }
 
+    // ---- drag and drop (touch and mouse); click-then-click still works ----
+    function enableBoardDrag(boardEl, pieceSelector, canStart, onDrop) {
+      if (!boardEl) return;
+      boardEl.style.touchAction = "none";
+      boardEl.style.userSelect = "none";
+      boardEl.style.webkitUserSelect = "none";
+      let st = null, ghost = null, suppress = false;
+      const cleanup = () => {
+        if (ghost) { ghost.remove(); ghost = null; }
+        if (st && st.pieceEl) st.pieceEl.style.opacity = "";
+        if (st && st.drag) { try { boardEl.releasePointerCapture(st.id); } catch (e) {} }
+        st = null;
+      };
+      const moveGhost = (e) => {
+        if (!ghost) return;
+        ghost.style.left = (e.clientX - ghost.offsetWidth / 2) + "px";
+        ghost.style.top = (e.clientY - ghost.offsetHeight / 2) + "px";
+      };
+      boardEl.addEventListener("dragstart", (e) => e.preventDefault());
+      boardEl.addEventListener("click", (e) => {
+        if (suppress) { e.stopPropagation(); e.preventDefault(); suppress = false; }
+      }, true);
+      boardEl.addEventListener("pointerdown", (e) => {
+        if (st) cleanup();
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+        const sqEl = e.target.closest && e.target.closest(".sq");
+        if (!sqEl || !boardEl.contains(sqEl)) return;
+        const pieceEl = sqEl.querySelector(pieceSelector);
+        const sq = sqEl.dataset.sq;
+        if (!pieceEl || !sq || !canStart(sq)) return;
+        st = { sq, sqEl, pieceEl, id: e.pointerId, x: e.clientX, y: e.clientY, drag: false };
+      });
+      boardEl.addEventListener("pointermove", (e) => {
+        if (!st || e.pointerId !== st.id) return;
+        if (!st.drag) {
+          if (Math.hypot(e.clientX - st.x, e.clientY - st.y) < 6) return;
+          st.drag = true;
+          const cs = getComputedStyle(st.pieceEl), r = st.sqEl.getBoundingClientRect();
+          ghost = document.createElement("div");
+          ghost.textContent = st.pieceEl.textContent;
+          Object.assign(ghost.style, {
+            position: "fixed", left: "0px", top: "0px", width: (r.width * 1.25) + "px", height: (r.height * 1.25) + "px",
+            display: "flex", alignItems: "center", justifyContent: "center", pointerEvents: "none", zIndex: "99999",
+            fontSize: (parseFloat(cs.fontSize) * 1.25) + "px", fontFamily: cs.fontFamily, fontWeight: cs.fontWeight,
+            color: cs.color, textShadow: cs.textShadow, lineHeight: "1", webkitTextStroke: cs.webkitTextStroke
+          });
+          document.body.appendChild(ghost);
+          st.pieceEl.style.opacity = "0.3";
+          try { boardEl.setPointerCapture(st.id); } catch (err) {}
+        }
+        e.preventDefault();
+        moveGhost(e);
+      });
+      boardEl.addEventListener("pointerup", (e) => {
+        if (!st || e.pointerId !== st.id) return;
+        if (!st.drag) { st = null; return; }
+        const from = st.sq;
+        if (ghost) ghost.style.display = "none";
+        const under = document.elementFromPoint(e.clientX, e.clientY);
+        const toEl = under && under.closest ? under.closest(".sq") : null;
+        const to = toEl && boardEl.contains(toEl) ? toEl.dataset.sq : null;
+        cleanup();
+        suppress = true;
+        setTimeout(() => { suppress = false; }, 80);
+        if (to && to !== from) onDrop(from, to);
+      });
+      boardEl.addEventListener("pointercancel", () => { cleanup(); });
+    }
+
+    enableBoardDrag(document.getElementById("board"), ".piece",
+      (sq) => {
+        if (isModalBlockingInteraction() || revertingInvalidMove || gameResultInfo || state.game_over || state.game_outcome) return false;
+        if (appScreenMode === "game") {
+          const expectedTurn = landingChosenSide === "black" ? "b" : "w";
+          if (state.turn && state.turn !== expectedTurn) return false;
+        }
+        const sym = getActiveBoardMap()[sq];
+        return !!(sym && isPieceOwnedByCurrentTurn(sym));
+      },
+      async (fromSq, toSq) => {
+        if (isModalBlockingInteraction() || revertingInvalidMove || gameResultInfo || state.game_over || state.game_outcome) return;
+        selectedSq = null;
+        if (isPawnPromotionMove(fromSq, toSq)) {
+          const legal = state.legal_moves || [];
+          if (!legal.includes(`${fromSq}${toSq}q`)) {
+            triggerInvalidSquareFeedback(toSq);
+            renderBoard();
+            return;
+          }
+          renderBoard();
+          openPromotionModal(fromSq, toSq);
+          return;
+        }
+        await finalizeMove(`${fromSq}${toSq}`);
+      });
+
     function renderEval() {
       const ev = state.eval || { label: "0.0", white_pct: 50 };
       const pct = Math.max(3, Math.min(97, Number(ev.white_pct ?? 50)));
