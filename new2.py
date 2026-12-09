@@ -2384,7 +2384,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 
     @media (max-width: 720px) {
-      body.landing-mode .board-card { display: none !important; }
       body:not(.auth-required).landing-mode .landing-backdrop {
         background: var(--bg);
         align-items: flex-start;
@@ -7644,7 +7643,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   function tick(){if(mode!=="wait")return;var left=(endAt-Date.now())/1000;
     if(left<=0){mode="";refresh();return}
     b.textContent=(b.dataset.rest==="1"?"Try again in ":"Next review ")+clock(left)}
-  function show(){b.style.display="block";clamp()}
+  var placed=false;
+  function show(){b.style.display="block";if(!placed){placed=true;place()}else{clamp()}}
   function refresh(){
     fetch("/review/summary").then(function(r){return r.ok?r.json():null}).then(function(s){
       if(timer){clearInterval(timer);timer=null}
@@ -7681,7 +7681,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   };
   document.addEventListener("visibilitychange",function(){if(!document.hidden)refresh()});
   setInterval(function(){if(!document.hidden)refresh()},60000);
-  place();refresh();
+  refresh();
 })();
 </script>
 </body>
