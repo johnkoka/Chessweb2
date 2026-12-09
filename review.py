@@ -323,6 +323,14 @@ def register(app, current_user, require_auth_api):
         force = bool(gst.get("failed"))
         due = db.review_due_card_ids(user, now)
         plies = [dict(p, d=bool(p["c"] and p["c"] in due)) for p in line["data"]["plies"]]
+        try:  # legal moves at each of the student's turns, so the browser can reject illegal drops instantly
+            board = chess.Board(line["data"]["start_fen"])
+            for p in plies:
+                if p.get("c"):
+                    p["l"] = " ".join(sorted({m.uci()[:4] for m in board.legal_moves}))
+                board.push_uci(p["u"])
+        except Exception:
+            pass
         return jsonify({"status": "ok", "line_id": data.get("line_id"), "force": force, "title": line["title"], "collection": line["collection"],
                         "side": line["side"], "start_fen": line["data"]["start_fen"], "plies": plies})
 
@@ -376,7 +384,15 @@ def register(app, current_user, require_auth_api):
         card = db.review_get(user, str(data.get("card_id") or ""))
         if not card:
             return jsonify({"status": "error", "message": "Card not found."}), 404
-        guess = str(data.get("uci") or "").strip().lower()[:4]
+        full = str(data.get("uci") or "").strip().lower()[:5]
+        guess = full[:4]
+        try:  # a move that is not even legal is not a mistake: the piece just goes back
+            board = chess.Board(card["fen"])
+            legal = {m.uci()[:4] for m in board.legal_moves}
+            if len(guess) != 4 or guess not in legal:
+                return jsonify({"status": "ok", "illegal": True})
+        except Exception:
+            pass
         hit = next((a for a in card["accepted"] if a["uci"][:4] == guess), None)
         if hit and card["due_ts"] > now:
             return jsonify({"status": "ok", "correct": True})  # not due yet: right, but no new schedule
@@ -483,7 +499,7 @@ button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 .sq{display:flex;align-items:center;justify-content:center;font-size:min(9vw,50px);line-height:1;cursor:pointer;position:relative;min-width:0;min-height:0;overflow:hidden;aspect-ratio:1}.sq span{display:block;line-height:1;pointer-events:none}
 .co{position:absolute;font:700 min(2.6vw,12px)/1 system-ui,sans-serif;font-style:normal;pointer-events:none;z-index:1}.co.r{top:3px;left:4px}.co.f{bottom:3px;right:4px}.sq.l .co{color:var(--dark)}.sq.d .co{color:var(--light)}
 .sq.l{background:var(--light)}.sq.d{background:var(--dark)}
-.sq.sel{box-shadow:inset 0 0 0 4px #f6c90e}.sq.ok{background-image:linear-gradient(rgba(255,235,59,.35),rgba(255,235,59,.35)) !important}.sq.alt{background:#4aa3ff !important;background-image:none !important}.sq.bad{background:#e74c3c !important;background-image:none !important}#board{position:relative}#board svg.arrows{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.sq.last{background-image:linear-gradient(rgba(255,235,59,.35),rgba(255,235,59,.35))}
+.hintdot{position:absolute;left:50%;top:50%;width:30%;height:30%;transform:translate(-50%,-50%);border-radius:50%;background:rgba(20,20,20,.3);pointer-events:none;z-index:4}.hintdot.occ{width:88%;height:88%;background:transparent;border:5px solid rgba(20,20,20,.3);box-sizing:border-box}.sq.sel{box-shadow:inset 0 0 0 4px #f6c90e}.sq.ok{background-image:linear-gradient(rgba(255,235,59,.35),rgba(255,235,59,.35)) !important}.sq.alt{background:#4aa3ff !important;background-image:none !important}.sq.bad{background:#e74c3c !important;background-image:none !important}#board{position:relative}#board svg.arrows{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.sq.last{background-image:linear-gradient(rgba(255,235,59,.35),rgba(255,235,59,.35))}
 .pw{color:#fff;text-shadow:0 0 2px #000,0 0 2px #000,0 0 3px #000}.pb{color:#111;text-shadow:0 0 1px #fff}
 #moves{margin:10px 0 4px;min-height:1.4em}#msg{min-height:1.6em;font-weight:600;margin:6px 0}
 .good{color:#2ecc71}.err{color:#e74c3c}.muted{opacity:.7}h2{margin:6px 0 10px;font-size:1.15rem}
@@ -523,7 +539,7 @@ let L=null,i=0,pos={},flip=false,sel=null,locked=true,last=[],sans=[],token=0,st
 let queue=[],session=false,sBad=0,sFirst="",sTotal=0,asked=new Set(),gTitle="";
 
     // ---- drag and drop (touch and mouse); click-then-click still works ----
-function enableBoardDrag(boardEl, pieceSelector, canStart, onDrop) {
+function enableBoardDrag(boardEl, pieceSelector, canStart, onDrop, onDragStart, onDragEnd) {
   if (!boardEl) return;
   boardEl.style.touchAction = "none";
   boardEl.style.userSelect = "none";
@@ -591,12 +607,65 @@ function enableBoardDrag(boardEl, pieceSelector, canStart, onDrop) {
   boardEl.addEventListener("pointercancel", () => { cleanup(); });
 }
 
-enableBoardDrag($("board"),".pw,.pb",sq=>!locked&&!over&&!!L&&mine(pos[sq]),(from,to)=>{if(locked||over||!L)return;sel=from;click(to)});
+    // ---- sounds (made in the browser; switched on in Settings, remembered on this device) ----
+let _cwAc = null, _cwNoise = null;
+function soundEnabled() { try { return localStorage.getItem("cw_sound") === "1"; } catch (e) { return false; } }
+function cwAudio() {
+  try {
+    if (!_cwAc) { const C = window.AudioContext || window.webkitAudioContext; if (!C) return null; _cwAc = new C(); }
+    if (_cwAc.state === "suspended") _cwAc.resume();
+    return _cwAc;
+  } catch (e) { return null; }
+}
+function cwNoise(ac) {
+  if (_cwNoise) return _cwNoise;
+  const n = Math.floor(ac.sampleRate * 0.08), b = ac.createBuffer(1, n, ac.sampleRate), d = b.getChannelData(0);
+  for (let k = 0; k < n; k++) d[k] = Math.random() * 2 - 1;
+  return (_cwNoise = b);
+}
+function cwKnock(ac, t, o) {
+  const out = ac.createGain(); out.gain.value = o.vol; out.connect(ac.destination);
+  [[1, 1, o.decay], [o.ratio, o.partial, o.decay * 0.55]].forEach(([r, amp, dec]) => {   // two wood resonances
+    const osc = ac.createOscillator(), og = ac.createGain();
+    osc.type = "sine"; osc.frequency.setValueAtTime(o.freq * r, t); osc.frequency.exponentialRampToValueAtTime(o.freq * r * 0.72, t + dec);
+    og.gain.setValueAtTime(amp, t); og.gain.exponentialRampToValueAtTime(0.001, t + dec);
+    osc.connect(og); og.connect(out); osc.start(t); osc.stop(t + dec + 0.02);
+  });
+  const src = ac.createBufferSource(), bp = ac.createBiquadFilter(), ng = ac.createGain();   // the short "tap" of wood on wood
+  src.buffer = cwNoise(ac); bp.type = "bandpass"; bp.frequency.value = o.click; bp.Q.value = 0.8;
+  ng.gain.setValueAtTime(o.clickVol, t); ng.gain.exponentialRampToValueAtTime(0.001, t + o.clickDecay);
+  src.connect(bp); bp.connect(ng); ng.connect(out); src.start(t); src.stop(t + o.clickDecay + 0.02);
+}
+function playSound(kind) {
+  if (!soundEnabled()) return;
+  const ac = cwAudio(); if (!ac) return;
+  const t = ac.currentTime + 0.005;
+  if (kind === "move") cwKnock(ac, t, { vol: 1.0, freq: 260, ratio: 2.4, partial: 0.32, decay: 0.07, click: 1100, clickVol: 0.6, clickDecay: 0.02 });
+  else if (kind === "capture") cwKnock(ac, t, { vol: 1.25, freq: 165, ratio: 2.2, partial: 0.45, decay: 0.13, click: 800, clickVol: 1.1, clickDecay: 0.035 });
+  else if (kind === "illegal" || kind === "fail") {
+    const o = ac.createOscillator(), f = ac.createBiquadFilter(), g = ac.createGain();
+    const fail = kind === "fail", dur = fail ? 0.5 : 0.2;
+    o.type = fail ? "triangle" : "square";
+    o.frequency.setValueAtTime(fail ? 330 : 120, t); o.frequency.exponentialRampToValueAtTime(fail ? 150 : 90, t + dur);
+    f.type = "lowpass"; f.frequency.value = fail ? 900 : 500;
+    g.gain.setValueAtTime(fail ? 0.28 : 0.16, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(f); f.connect(g); g.connect(ac.destination); o.start(t); o.stop(t + dur + 0.02);
+  }
+}
+document.addEventListener("pointerdown", () => { if (soundEnabled()) cwAudio(); }, { passive: true });
+
+function hintsEnabled(){try{return localStorage.getItem("cw_hints")==="1"}catch(e){return false}}
+function clearHintDots(){document.querySelectorAll("#board .hintdot").forEach(n=>n.remove())}
+function showHintDots(sq){clearHintDots();if(!hintsEnabled()||!L||locked||over)return;const p=L.plies[i];if(!p||!p.l)return;
+ p.l.split(" ").filter(m=>m.slice(0,2)==sq).forEach(m=>{const to=m.slice(2,4),el=document.querySelector('#board .sq[data-sq="'+to+'"]');if(!el)return;
+  const d=document.createElement("span");d.className="hintdot"+(el.querySelector(".pw,.pb")?" occ":"");el.appendChild(d)})}
+enableBoardDrag($("board"),".pw,.pb",sq=>!locked&&!over&&!!L&&mine(pos[sq]),(from,to)=>{if(locked||over||!L)return;sel=from;click(to)},sq=>showHintDots(sq),()=>clearHintDots());
 function parse(fen){const m={};fen.split(" ")[0].split("/").forEach((row,k)=>{let f=0;for(const ch of row){if(/\d/.test(ch))f+=+ch;else{m["abcdefgh"[f]+(8-k)]=ch;f++}}});return m}
-function applyUci(u){const f=u.slice(0,2),t=u.slice(2,4),p=pos[f];if(!p)return;
- if(p.toLowerCase()=="p"&&f[0]!=t[0]&&!pos[t])delete pos[t[0]+f[1]];
+let quiet=false;
+function applyUci(u){const f=u.slice(0,2),t=u.slice(2,4),p=pos[f];if(!p)return;let cap=!!pos[t];
+ if(p.toLowerCase()=="p"&&f[0]!=t[0]&&!pos[t]){delete pos[t[0]+f[1]];cap=true}
  if(p.toLowerCase()=="k"&&Math.abs(f.charCodeAt(0)-t.charCodeAt(0))==2){const r=f[1];if(t[0]=="g"){pos["f"+r]=pos["h"+r];delete pos["h"+r]}else{pos["d"+r]=pos["a"+r];delete pos["a"+r]}}
- delete pos[f];pos[t]=u.length>4?(p==p.toUpperCase()?u[4].toUpperCase():u[4].toLowerCase()):p;last=[f,t]}
+ delete pos[f];pos[t]=u.length>4?(p==p.toUpperCase()?u[4].toUpperCase():u[4].toLowerCase()):p;last=[f,t];if(!quiet)playSound(cap?"capture":"move")}
 function draw(){const b=$("board");b.innerHTML="";
  for(let r=0;r<8;r++)for(let c=0;c<8;c++){const f=flip?7-c:c,rk=flip?r+1:8-r,sq="abcdefgh"[f]+rk;
   const d=document.createElement("div");d.className="sq "+(((f+rk)%2)?"d":"l");d.dataset.sq=sq;
@@ -604,7 +673,8 @@ function draw(){const b=$("board");b.innerHTML="";
   if(c==0){const n=document.createElement("i");n.className="co r";n.textContent=rk;d.appendChild(n)}
   if(r==7){const n=document.createElement("i");n.className="co f";n.textContent="abcdefgh"[f];d.appendChild(n)}
   const p=pos[sq];if(p){const s=document.createElement("span");s.textContent=G[p.toLowerCase()];s.className=p==p.toUpperCase()?"pw":"pb";d.appendChild(s)}
-  d.onclick=()=>click(sq);b.appendChild(d)}}
+  d.onclick=()=>click(sq);b.appendChild(d)}
+ if(sel)showHintDots(sel)}
 function movesText(){let n=startFull,w=startWhite,o=[];sans.forEach((s,k)=>{if(w)o.push(n+". "+s);else{o.push(k==0?n+"... "+s:s);n++}w=!w});return o.join(" ")}
 function refresh(){$("moves").textContent=movesText();draw()}
 function box(txt,btn){$("ovtxt").innerHTML=txt;$("nextLine").style.display=btn=="next"?"block":"none";$("done").style.display=btn=="done"?"block":"none";$("ovl").style.display="flex"}
@@ -649,18 +719,20 @@ async function click(sq){if(locked||over||!L)return;const p=L.plies[i];
  if(mine(pos[sq])){sel=sq;refresh();return}
  const from=sel,pc=pos[from];sel=null;
  let uci=from+sq;if(pc&&pc.toLowerCase()=="p"&&(sq[1]=="8"||sq[1]=="1"))uci+="q";
+ if(p&&p.l&&!p.l.split(" ").includes(uci.slice(0,4))){playSound("illegal");refresh();return}   // illegal move: nothing happens, no waiting
  answerMove(uci)}
 async function answerMove(uci){const p=L.plies[i];locked=true;const my=token;
  const keep=Object.assign({},pos),keepLast=last.slice();
  asked.add(p.c);applyUci(uci);refresh();   // the piece moves straight away
  const r=await post("/review/answer",{card_id:p.c,uci});if(my!=token)return;
+ if(r.illegal){playSound("illegal");pos=keep;last=keepLast;locked=false;sel=null;refresh();return}   // not a legal move: piece goes back, no penalty
  if(!r.correct){await failGame(my);return}
  if(uci.slice(0,4)==p.u.slice(0,4)){sans.push(p.s);i++;refresh();step(my);return}
  await sleep(1000);if(my!=token)return;   // another good move: carry on with this line's move
- pos=keep;last=keepLast;applyUci(p.u);sans.push(p.s);i++;refresh();step(my)}
+ pos=keep;last=keepLast;quiet=true;applyUci(p.u);quiet=false;sans.push(p.s);i++;refresh();step(my)}
 async function failGame(my){over=true;locked=true;queue=[];session=false;
  await post("/review/line_done",{line_id:sFirst,passed:false,wrong:1});if(my!=token)return;
- box("<b style='font-size:1.1rem'>You failed.</b><br>Come back in 4 hours to try again.","done")}
+ playSound("fail");box("<b style='font-size:1.1rem'>You failed.</b><br>Come back in 4 hours to try again.","done")}
 async function finish(my){locked=true;
  if(queue.length){box("<b style='font-size:1.1rem'>Line completed</b>","next");return}
  over=true;session=false;

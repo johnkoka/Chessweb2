@@ -1299,6 +1299,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       z-index: 2;
     }
 
+    .hintdot{position:absolute;left:50%;top:50%;width:30%;height:30%;transform:translate(-50%,-50%);border-radius:50%;background:rgba(20,20,20,.3);pointer-events:none;z-index:4}.hintdot.occ{width:88%;height:88%;background:transparent;border:5px solid rgba(20,20,20,.3);box-sizing:border-box}
     .sq.selected:not(.marked-sq):not(.invalid-sq)::before {
       content: "";
       position: absolute;
@@ -2939,6 +2940,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                   <div class="landing-setting-row">
                     <span>Auto-flip for Black</span>
                     <input type="checkbox" id="landAutoFlipBlack" checked />
+                  </div>
+                  <div class="landing-setting-row">
+                    <span>Show Legal Moves</span>
+                    <input type="checkbox" id="landHintsToggle" />
+                  </div>
+                  <div class="landing-setting-row">
+                    <span>Sound</span>
+                    <input type="checkbox" id="landSoundToggle" />
                   </div>
                   <div class="btn-row" style="margin-top:10px;">
                     <button type="button" class="primary" style="width:100%;" id="landSettingsDoneBtn">Done</button>
@@ -5622,6 +5631,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       renderEval();
 
       if (landingChosenOpponent === "bot" && landingChosenSide === "black" && state.turn === "w") {
+        await new Promise((r) => setTimeout(r, 1000));
         await postAction("/stockfish_move", {}, { keepAutoPlay: false });
         checkAutomaticGameOutcome({ showFinalMoveFirst: false });
       }
@@ -5693,6 +5703,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (panelsCheckbox) panelsCheckbox.checked = !panelsHidden;
       document.getElementById("landEvalToggle").checked = document.querySelector(".eval-wrap").style.display !== "none";
       document.getElementById("landAutoFlipBlack").checked = landingAutoFlipBlack;
+      document.getElementById("landHintsToggle").checked = hintsEnabled();
+      document.getElementById("landSoundToggle").checked = soundEnabled();
       showLandingStep("settings");
     }
 
@@ -5709,6 +5721,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const showEval = document.getElementById("landEvalToggle").checked;
       document.querySelector(".eval-wrap").style.display = showEval ? "" : "none";
       landingAutoFlipBlack = document.getElementById("landAutoFlipBlack").checked;
+      try { localStorage.setItem("cw_hints", document.getElementById("landHintsToggle").checked ? "1" : "0"); } catch (e) {}
+      clearHintDots();
+      try { localStorage.setItem("cw_sound", document.getElementById("landSoundToggle").checked ? "1" : "0"); } catch (e) {}
+      if (soundEnabled()) playSound("move");
 
       if (appScreenMode === "theory") {
         fetchUserTheoryDataFromServer().then(() => renderTheoryLessonView());
@@ -5762,6 +5778,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function triggerInvalidSquareFeedback(sqName) {
       if (!sqName) return;
+      playSound("illegal");
       invalidSquareFlash = sqName;
       renderBoard();
       setTimeout(() => {
@@ -5865,6 +5882,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       }
 
+      if (!isFreeEditEnabled() && Array.isArray(state.legal_moves) && state.legal_moves.length) {
+        const isLegal = state.legal_moves.some((m) => m === moveUci || (moveUci.length === 4 && m.slice(0, 4) === moveUci));
+        if (!isLegal) {
+          selectedSq = null;
+          triggerInvalidSquareFeedback(moveUci.slice(2, 4));
+          return;
+        }
+      }
+
       const useRepertoirePractice = appScreenMode !== "game" && hasLoadedRepertoireMaterial() && !isFreeEditEnabled();
 
       if (useRepertoirePractice) {
@@ -5882,6 +5908,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         selectedSq = null;
         renderBoard();
 
+        const moveShownAt = Date.now();
         requestInFlight = true;
         let payload = null;
         try {
@@ -5904,6 +5931,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
 
         if (payload && payload.repertoire_ok) {
+          if (payload.reply_san) {  // the computer's reply appears 1 second after your move, so it feels natural
+            const left = 1000 - (Date.now() - moveShownAt);
+            if (left > 0) {
+              revertingInvalidMove = true;
+              await new Promise((r) => setTimeout(r, left));
+              revertingInvalidMove = false;
+            }
+          }
           previewBoardOverride = null;
           state = payload;
           if (typeof state.pgn === "string") {
@@ -5926,6 +5961,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           renderBoard();
 
           animateRevertPiece(fromSq, toSq, movedPieceSym, () => {
+            soundSkipNext = true;
             previewBoardOverride = null;
             invalidSquareFlash = null;
             revertingInvalidMove = false;
@@ -5953,17 +5989,31 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (appScreenMode === "game") {
         const endedAfterPlayerMove = checkAutomaticGameOutcome({ showFinalMoveFirst: true });
         if (!endedAfterPlayerMove && landingChosenOpponent === "bot" && !state.game_over) {
+          await new Promise((r) => setTimeout(r, 1000));  // the bot "thinks" for a second
+          if (appScreenMode !== "game" || state.game_over || state.game_outcome ||
+              state.turn === (landingChosenSide === "black" ? "b" : "w")) return;  // game changed while waiting
           await postAction("/stockfish_move", {}, { bringTreeIntoView: true, scrollMoveTree: true });
           checkAutomaticGameOutcome({ showFinalMoveFirst: true });
         }
       }
     }
 
+    let soundPrevBoard = null, soundSkipNext = false;
     function renderBoard() {
       const boardEl = document.getElementById("board");
       boardEl.innerHTML = "";
 
       const board = getActiveBoardMap();
+      {
+        const keys = Object.keys(board);
+        if (soundPrevBoard && !soundSkipNext) {
+          let diff = 0;
+          new Set([...keys, ...Object.keys(soundPrevBoard)]).forEach((k) => { if (board[k] !== soundPrevBoard[k]) diff++; });
+          if (diff >= 1 && diff <= 4) playSound(keys.length < Object.keys(soundPrevBoard).length ? "capture" : "move");
+        }
+        soundSkipNext = false;
+        soundPrevBoard = Object.assign({}, board);
+      }
       const lastMove = previewBoardOverride ? [] : (state.last_move || []);
       const ranks = flipped ? [...RANKS].reverse() : RANKS;
       const files = flipped ? [...FILES].reverse() : FILES;
@@ -6078,10 +6128,76 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           boardEl.appendChild(el);
         });
       });
+      if (selectedSq) showHintDots(legalDestsFrom(selectedSq));
+    }
+
+    // ---- sounds (made in the browser; switched on in Settings, remembered on this device) ----
+    let _cwAc = null, _cwNoise = null;
+    function soundEnabled() { try { return localStorage.getItem("cw_sound") === "1"; } catch (e) { return false; } }
+    function cwAudio() {
+      try {
+        if (!_cwAc) { const C = window.AudioContext || window.webkitAudioContext; if (!C) return null; _cwAc = new C(); }
+        if (_cwAc.state === "suspended") _cwAc.resume();
+        return _cwAc;
+      } catch (e) { return null; }
+    }
+    function cwNoise(ac) {
+      if (_cwNoise) return _cwNoise;
+      const n = Math.floor(ac.sampleRate * 0.08), b = ac.createBuffer(1, n, ac.sampleRate), d = b.getChannelData(0);
+      for (let k = 0; k < n; k++) d[k] = Math.random() * 2 - 1;
+      return (_cwNoise = b);
+    }
+    function cwKnock(ac, t, o) {
+      const out = ac.createGain(); out.gain.value = o.vol; out.connect(ac.destination);
+      [[1, 1, o.decay], [o.ratio, o.partial, o.decay * 0.55]].forEach(([r, amp, dec]) => {   // two wood resonances
+        const osc = ac.createOscillator(), og = ac.createGain();
+        osc.type = "sine"; osc.frequency.setValueAtTime(o.freq * r, t); osc.frequency.exponentialRampToValueAtTime(o.freq * r * 0.72, t + dec);
+        og.gain.setValueAtTime(amp, t); og.gain.exponentialRampToValueAtTime(0.001, t + dec);
+        osc.connect(og); og.connect(out); osc.start(t); osc.stop(t + dec + 0.02);
+      });
+      const src = ac.createBufferSource(), bp = ac.createBiquadFilter(), ng = ac.createGain();   // the short "tap" of wood on wood
+      src.buffer = cwNoise(ac); bp.type = "bandpass"; bp.frequency.value = o.click; bp.Q.value = 0.8;
+      ng.gain.setValueAtTime(o.clickVol, t); ng.gain.exponentialRampToValueAtTime(0.001, t + o.clickDecay);
+      src.connect(bp); bp.connect(ng); ng.connect(out); src.start(t); src.stop(t + o.clickDecay + 0.02);
+    }
+    function playSound(kind) {
+      if (!soundEnabled()) return;
+      const ac = cwAudio(); if (!ac) return;
+      const t = ac.currentTime + 0.005;
+      if (kind === "move") cwKnock(ac, t, { vol: 1.0, freq: 260, ratio: 2.4, partial: 0.32, decay: 0.07, click: 1100, clickVol: 0.6, clickDecay: 0.02 });
+      else if (kind === "capture") cwKnock(ac, t, { vol: 1.25, freq: 165, ratio: 2.2, partial: 0.45, decay: 0.13, click: 800, clickVol: 1.1, clickDecay: 0.035 });
+      else if (kind === "illegal" || kind === "fail") {
+        const o = ac.createOscillator(), f = ac.createBiquadFilter(), g = ac.createGain();
+        const fail = kind === "fail", dur = fail ? 0.5 : 0.2;
+        o.type = fail ? "triangle" : "square";
+        o.frequency.setValueAtTime(fail ? 330 : 120, t); o.frequency.exponentialRampToValueAtTime(fail ? 150 : 90, t + dur);
+        f.type = "lowpass"; f.frequency.value = fail ? 900 : 500;
+        g.gain.setValueAtTime(fail ? 0.28 : 0.16, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+        o.connect(f); f.connect(g); g.connect(ac.destination); o.start(t); o.stop(t + dur + 0.02);
+      }
+    }
+    document.addEventListener("pointerdown", () => { if (soundEnabled()) cwAudio(); }, { passive: true });
+
+    // ---- legal-move dots (switched on in Settings, remembered on this device) ----
+    function hintsEnabled() { try { return localStorage.getItem("cw_hints") === "1"; } catch (e) { return false; } }
+    function clearHintDots() { document.querySelectorAll("#board .hintdot").forEach((n) => n.remove()); }
+    function showHintDots(dests) {
+      clearHintDots();
+      if (!hintsEnabled() || !dests) return;
+      dests.forEach((to) => {
+        const el = document.querySelector('#board .sq[data-sq="' + to + '"]');
+        if (!el) return;
+        const d = document.createElement("span");
+        d.className = "hintdot" + (el.querySelector(".piece") ? " occ" : "");
+        el.appendChild(d);
+      });
+    }
+    function legalDestsFrom(sq) {
+      return (state.legal_moves || []).filter((m) => m.slice(0, 2) === sq).map((m) => m.slice(2, 4));
     }
 
     // ---- drag and drop (touch and mouse); click-then-click still works ----
-    function enableBoardDrag(boardEl, pieceSelector, canStart, onDrop) {
+    function enableBoardDrag(boardEl, pieceSelector, canStart, onDrop, onDragStart, onDragEnd) {
       if (!boardEl) return;
       boardEl.style.touchAction = "none";
       boardEl.style.userSelect = "none";
@@ -6090,7 +6206,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const cleanup = () => {
         if (ghost) { ghost.remove(); ghost = null; }
         if (st && st.pieceEl) st.pieceEl.style.opacity = "";
-        if (st && st.drag) { try { boardEl.releasePointerCapture(st.id); } catch (e) {} }
+        if (st && st.drag) { try { boardEl.releasePointerCapture(st.id); } catch (e) {} if (onDragEnd) onDragEnd(); }
         st = null;
       };
       const moveGhost = (e) => {
@@ -6128,6 +6244,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           });
           document.body.appendChild(ghost);
           st.pieceEl.style.opacity = "0.3";
+          if (onDragStart) onDragStart(st.sq);
           try { boardEl.setPointerCapture(st.id); } catch (err) {}
         }
         e.preventDefault();
@@ -6174,7 +6291,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           return;
         }
         await finalizeMove(`${fromSq}${toSq}`);
-      });
+      },
+      (sq) => showHintDots(legalDestsFrom(sq)),
+      () => clearHintDots());
 
     function renderEval() {
       const ev = state.eval || { label: "0.0", white_pct: 50 };
